@@ -623,8 +623,12 @@ function estimateDay(byAsin, estPrice = {}, trailing = {}) {
     const unpricedUs = Math.max(0, (d.unitsUs || 0) - (d.pricedUs || 0));
 
     if (unpricedCa > 0) {
-      let price = estPrice[asin]?.ca ?? null;
-      if (price == null && (d.pricedCa || 0) > 0 && (d.revenueCad || 0) > 0) price = d.revenueCad / d.pricedCa;
+      // Same-day realized price FIRST: it carries today's deal pricing. The
+      // live listing price is the pre-deal price, so on Black Friday 2026 it
+      // overstated pending revenue +8-13% with units exact. Listing price is
+      // the fallback when nothing has priced yet today; trailing after that.
+      let price = ((d.pricedCa || 0) > 0 && (d.revenueCad || 0) > 0) ? d.revenueCad / d.pricedCa : null;
+      if (price == null) price = estPrice[asin]?.ca ?? null;
       if (price == null) price = trailing[asin]?.ca ?? null;
       if (!Number.isFinite(price) || price <= 0) price = null;
       if (price != null) {
@@ -638,8 +642,12 @@ function estimateDay(byAsin, estPrice = {}, trailing = {}) {
     }
 
     if (unpricedUs > 0) {
-      let price = estPrice[asin]?.us ?? null;
-      if (price == null && (d.pricedUs || 0) > 0 && (d.revenueUsd || 0) > 0) price = d.revenueUsd / d.pricedUs;
+      // Same-day realized price FIRST: it carries today's deal pricing. The
+      // live listing price is the pre-deal price, so on Black Friday 2026 it
+      // overstated pending revenue +8-13% with units exact. Listing price is
+      // the fallback when nothing has priced yet today; trailing after that.
+      let price = ((d.pricedUs || 0) > 0 && (d.revenueUsd || 0) > 0) ? d.revenueUsd / d.pricedUs : null;
+      if (price == null) price = estPrice[asin]?.us ?? null;
       if (price == null) price = trailing[asin]?.us ?? null;
       if (!Number.isFinite(price) || price <= 0) price = null;
       if (price != null) {
