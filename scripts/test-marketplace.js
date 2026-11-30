@@ -44,6 +44,7 @@ function run(label, file, args = []) {
     ['margin guard + cogs gaps', 'margin-guard.test.js'],
     ['settlement / fee-preview readers', 'settlements.test.js'],
     ['pending-order price ladder', 'estimate-day.test.js'],
+    ['orders day-write shrink guard', 'day-write-guard.test.js'],
   ]) if (!run(label, path.join(DIR, file))) failures++;
 
   // Stub server for the API + page checks

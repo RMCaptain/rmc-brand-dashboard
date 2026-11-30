@@ -3208,7 +3208,7 @@ app.get('/api/metrics/today', async (req, res) => {
 // Callers pass the ESTIMATED byAsin (getEstimatedState / byAsinEstimated from
 // computeDayFromOrders) — Pending-order revenue is already priced via the
 // estimateDay ladder, so no extrapolation happens here.
-async function persistOrdersDay(date, byAsin, { allowClear = true } = {}) {
+async function persistOrdersDay(date, byAsin, { allowClear = true, force = false } = {}) {
   if (!date || !byAsin || Object.keys(byAsin).length === 0) return 0;
   const { brands } = await loadBrands();
   const asinBrand = {};
@@ -3231,6 +3231,27 @@ async function persistOrdersDay(date, byAsin, { allowClear = true } = {}) {
       revenue_usd: Math.round(num(d.revenueUsd) * 100) / 100,
     }));
   if (rows.length === 0) return 0;
+
+  // Shrink guard (sync/dayWriteGuard): a partial Orders pull must never
+  // overwrite a fuller day — Nov 28 2026 went 406 → 243 CA units this way.
+  {
+    const existing = [];
+    for (let off = 0; ; off += 1000) {
+      const { data: ex, error: exErr } = await supabase.from('daily_metrics')
+        .select('asin,units').eq('date', date).order('asin', { ascending: true }).range(off, off + 999);
+      if (exErr) { console.warn(`[Orders] ${date}: shrink-guard read failed (${exErr.message}) — not writing`); return 0; }
+      existing.push(...(ex || []));
+      if (!ex || ex.length < 1000) break;
+    }
+    const g = require('./sync/dayWriteGuard').guardDayWrite(existing, rows, { incomplete: !allowClear, force });
+    if (!g.ok) {
+      console.warn(`[Orders] ${date}: write REFUSED by shrink guard — ${g.reason}. Existing data kept.`);
+      return 0;
+    }
+    if (g.keptLower) console.warn(`[Orders] ${date}: incomplete pull — kept ${g.keptLower} existing ASIN rows that this pull under-counted`);
+    rows.length = 0; rows.push(...g.rows);
+    if (rows.length === 0) return 0;
+  }
 
   const { error } = await supabase
     .from('daily_metrics')
