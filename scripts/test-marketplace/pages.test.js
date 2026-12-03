@@ -203,8 +203,21 @@ const near = (a, b, what) => assert.ok(Math.abs(a - b) <= 0.01, `${what}: ${a} v
     assert.strictEqual(w.MpScope.snsFor(zBrand), 7, 'S&S US scoped');
     near(w.MpScope.trafficOf(z1).buyBox, 85, 'sku traffic US buy box');
     w.MpScope.state.filter = 'UK';
-    assert.strictEqual(w.MpScope.snsFor(zBrand), null, 'S&S UK: no store → dash, never blended');
+    assert.strictEqual(w.MpScope.snsFor(zBrand), 3, 'S&S UK: UK store only (EU account), never blended');
     assert.strictEqual(w.MpScope.trafficOf(z.summary).sessions, null, 'traffic UK: no rows → dash');
+    // Per-marketplace inventory (brand.asinInventoryByMp): UK scope → UK stock only.
+    const blend = { asin: 'Z1', inventory: { onHand: 40, inbound: 0, reserved: 0, researching: 0, unfulfillable: 0 } };
+    assert.strictEqual(w.MpScope.inventoryOf(zBrand, blend).onHand, 7, 'inventory UK: UK snapshot');
+    assert.strictEqual(w.MpScope.inventoryOf(zBrand, blend).inbound, 2, 'inventory UK inbound');
+    w.MpScope.state.filter = 'CA';
+    assert.strictEqual(w.MpScope.inventoryOf(zBrand, blend).onHand, 30, 'inventory CA: CA snapshot, not the blend');
+    w.MpScope.state.filter = 'all';
+    assert.strictEqual(w.MpScope.inventoryOf(zBrand, blend).onHand, 47, 'inventory All: CA+US blend + UK, no double count');
+    // A marketplace with no store at all still reads as a dash, never a blend.
+    w.MpScope.state.filter = 'WMCA';
+    assert.strictEqual(w.MpScope.snsFor(zBrand), null, 'S&S WMCA: no store → dash, never blended');
+    assert.strictEqual(w.MpScope.inventoryOf(zBrand, blend), null, 'inventory WMCA: no store → dash');
+    w.MpScope.state.filter = 'UK';
     console.log('per-marketplace traffic + S&S: OK');
   }
 
