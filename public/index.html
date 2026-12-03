@@ -27,6 +27,7 @@
           <a href="/brands.html" class="nav-link">Brands</a>
           <a href="/products.html" class="nav-link">Products</a>
           <a href="/ppc.html" class="nav-link">PPC</a>
+          <a href="/promos.html" class="nav-link">Promos</a>
           <a href="/reports.html" class="nav-link">Reporting</a>
         </div>
       </div>
@@ -387,7 +388,7 @@
 
       // Aggregate across all brands
       let revCad = 0, revUsd = 0, units = 0, sessions = 0, refundUnits = 0;
-      let salesMp = 0, unitsMp = 0, promoMp = 0, creditMp = 0, creditEst = false, hasByMp = false;
+      let salesMp = 0, unitsMp = 0, promoMp = 0, creditMp = 0, dealFeesMp = 0, creditEst = false, hasByMp = false;
       // Sellerboard-direct net profit: when every active scoped slice is
       // Sellerboard-covered, the range's true profit is the sum of SB's own
       // per-slice net profit (actual COGS, all fees, refund costs, promos).
@@ -405,6 +406,7 @@
           // Brand promo credits: income line, folded into Sellerboard netProfit
           // server-side; the component formula adds it explicitly.
           creditMp += sumMp(bm.summary.byMp, 'promoCredit') || 0;
+          dealFeesMp += sumMp(bm.summary.byMp, 'dealFees') || 0;
           for (const m of scopedMps(bm.summary.byMp)) {
             if (m.promoCreditEstimated && m.promoCredit) creditEst = true;
             // "Active" must catch either sign: fees go negative on FBA
@@ -413,7 +415,7 @@
             // MpScope dependency) for the dashboard-scope test harness.
             const active = (m.units || 0) !== 0 || (m.sales || 0) !== 0 || (m.adSpend || 0) !== 0
               || (m.fees || 0) !== 0 || (m.refundAmount || 0) !== 0 || (m.promo || 0) !== 0 || (m.netProfit || 0) !== 0
-              || (m.promoCredit || 0) !== 0;
+              || (m.promoCredit || 0) !== 0 || (m.dealFees || 0) !== 0;
             if (!active) continue;
             if (m.source === 'sellerboard' && m.netProfit != null) npSb += toDisplay(m.netProfit, m.currency);
             else npAllSb = false;
@@ -472,7 +474,7 @@
       const promo = finMp ? promoMp : 0;
       const sbDirect = !!finMp && hasByMp && npAllSb;
       const grossProfit = sbDirect ? npSb
-        : sales - cogsTotal - amzFees - serviceFees - refunds - refundFee - adSpend - promo + (finMp ? creditMp : 0);
+        : sales - cogsTotal - amzFees - serviceFees - refunds - refundFee - adSpend - promo + (finMp ? creditMp - dealFeesMp : 0);
       const netProfit   = grossProfit;
       const estPayout   = sales - amzFees - serviceFees - adSpend - refunds;
       const margin      = sales > 0 ? (netProfit / sales) * 100 : null;
@@ -500,7 +502,7 @@
         sales, units, sessions, amzFees, serviceFees, refunds, refundCount, refundFee, adSpend,
         cogsTotal, grossProfit, netProfit, estPayout, margin, roi,
         realAcos, pctRefunds, source, flags,
-        promoCredit: finMp ? creditMp : 0, promoCreditEstimated: creditEst,
+        promoCredit: finMp ? creditMp : 0, dealFees: finMp ? dealFeesMp : 0, promoCreditEstimated: creditEst,
         // Today: fees are trailing-rate estimates (server sets this) — tile
         // renders ~ so an estimate never reads as settled truth.
         estimated: !!preset.financialsEstimated,
@@ -704,6 +706,7 @@
             </div>
             <div id="fee-breakdown-${key}" class="hidden">${feeRows}</div>
             ${row('Cost of goods', m.cogsTotal > 0 ? '-' + fmtC(m.cogsTotal) : '—', m.cogsTotal > 0 ? 'text-red-400' : 'text-slate-500')}
+            ${m.dealFees ? row('Event deal fees', '-' + fmtC(m.dealFees), 'text-red-400') : ''}
             ${m.promoCredit ? row('Brand promo credits' + (m.promoCreditEstimated ? ' (est.)' : ''), '+' + fmtC(m.promoCredit), 'text-emerald-400') : ''}
             <div class="my-1.5" style="border-top:1px solid var(--border)"></div>
             ${row('Gross profit', (m.grossProfit < 0 ? '-' : '') + fmtC(Math.abs(m.grossProfit)), gpClass)}
@@ -849,7 +852,7 @@
               // them made the brand table understate profit (2026-09-22).
               if (!((m.units || 0) !== 0 || (m.sales || 0) !== 0 || (m.adSpend || 0) !== 0
                 || (m.fees || 0) !== 0 || (m.refundAmount || 0) !== 0 || (m.netProfit || 0) !== 0
-                || (m.promoCredit || 0) !== 0)) continue;
+                || (m.promoCredit || 0) !== 0 || (m.dealFees || 0) !== 0)) continue;
               const mp = m.code;
               const costPerUnit = cogsFor(brand, sku.asin, mp);
               const disp = v => toDisplay(v, m.currency);
@@ -871,7 +874,7 @@
               const cogsDisp = disp(totalCogs);
               const netProfit = (sbSlice && m.netProfit != null)
                 ? disp(m.netProfit)
-                : ((costPerUnit > 0 && fees != null) ? rev - cogsDisp - fees - adSpend - refunds + disp(m.promoCredit || 0) : null);
+                : ((costPerUnit > 0 && fees != null) ? rev - cogsDisp - fees - adSpend - refunds + disp(((m.promoCredit || 0) - (m.dealFees || 0))) : null);
               const margin = netProfit != null && rev > 0 ? (netProfit / rev) * 100 : null;
               const inv = invForMp(brand, sku, mp);
               const inventory = inv == null ? null : (inv.onHand ?? 0) + (inv.inbound ?? 0) + (inv.reserved ?? 0) + (inv.researching ?? 0) + (inv.unfulfillable ?? 0);
@@ -894,7 +897,7 @@
                 inventory, costPerUnit, totalCogs,
                 costPerUnitDisp: disp(costPerUnit), totalCogsDisp: cogsDisp,
                 fees, feesEstimated: !!sku.feesEstimated, adSpend, refunds, netProfit, margin,
-                promoCredit: disp(m.promoCredit || 0),
+                promoCredit: disp(((m.promoCredit || 0) - (m.dealFees || 0))),
                 source: m.source, flags,
                 imageUrl: sku.imageUrl || null,
               });

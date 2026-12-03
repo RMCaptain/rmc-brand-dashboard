@@ -46,6 +46,25 @@ CREATE TABLE IF NOT EXISTS promo_credit_events (
 );
 ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS baseline_from date;
 ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS baseline_to   date;
+-- v2 (Mike, 2026-12-03): scope (entire catalog or picked ASINs), per-ASIN
+-- coverage %, Amazon deal fees (% of deal sales, daily base x days, flat per
+-- event — each with its own brand-covers switch), and the three
+-- confirmations a claim needs before it can be sent.
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS scope text NOT NULL DEFAULT 'catalog';
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS asins jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS asin_pct jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS fee_pct numeric NOT NULL DEFAULT 0;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS fee_pct_covered boolean NOT NULL DEFAULT true;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS fee_daily numeric NOT NULL DEFAULT 0;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS fee_days integer;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS totals jsonb;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS dates_confirmed_by text;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS dates_confirmed_at timestamptz;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS pct_confirmed_by text;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS pct_confirmed_at timestamptz;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS fees_confirmed_by text;
+ALTER TABLE promo_credit_events ADD COLUMN IF NOT EXISTS fees_confirmed_at timestamptz;
+ALTER TABLE promo_credit_rules  ADD COLUMN IF NOT EXISTS fee_pct_covered boolean NOT NULL DEFAULT true;
 CREATE INDEX IF NOT EXISTS promo_credit_events_brand_idx ON promo_credit_events (brand_id, start_date);
 
 CREATE TABLE IF NOT EXISTS promo_credit_daily (
@@ -59,6 +78,7 @@ CREATE TABLE IF NOT EXISTS promo_credit_daily (
   estimated  boolean NOT NULL DEFAULT true,     -- false once the brand's deduction is confirmed
   PRIMARY KEY (event_id, date, asin)
 );
+ALTER TABLE promo_credit_daily ADD COLUMN IF NOT EXISTS fee_cost numeric NOT NULL DEFAULT 0;   -- Amazon deal fees booked on this ASIN-day
 CREATE INDEX IF NOT EXISTS promo_credit_daily_date_idx ON promo_credit_daily (date);
 
 ALTER TABLE promo_credit_rules  ENABLE ROW LEVEL SECURITY;

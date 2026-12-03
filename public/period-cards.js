@@ -46,7 +46,7 @@
     return `${mo(f)} ${f.getDate()} – ${mo(t)} ${t.getDate()}, ${t.getFullYear()}`;
   }
 
-  const EMPTY = () => ({ sales: 0, units: 0, refundUnits: 0, refundAmount: 0, adSpend: 0, fees: null, cogs: 0, cogsOk: true, promo: 0, promoCredit: 0, promoCreditEstimated: false, netProfit: null, estimated: false,
+  const EMPTY = () => ({ sales: 0, units: 0, refundUnits: 0, refundAmount: 0, adSpend: 0, fees: null, cogs: 0, cogsOk: true, promo: 0, promoCredit: 0, dealFees: 0, promoCreditEstimated: false, netProfit: null, estimated: false,
     sessions: null, sns: null, sellableReturns: 0, sellableBasis: 0 });
 
   // Aggregate one preset-shaped payload ({ brands: { id: { summary, skus } } })
@@ -82,6 +82,7 @@
         out.promo   += M.sumMp(by, 'promo') || 0;
         // Brand promo credits (income): already inside SB netProfit and skuNet.
         out.promoCredit += M.sumMp(by, 'promoCredit') || 0;
+        out.dealFees += M.sumMp(by, 'dealFees') || 0;
         if (M.scopedMps(by).some(m => m.promoCredit && m.promoCreditEstimated)) out.promoCreditEstimated = true;
         for (const m of M.scopedMps(by)) {
           if (m.fees != null) out.fees = (out.fees || 0) + M.toDisplay(m.fees, m.currency);
@@ -150,7 +151,12 @@
       promo: scale(mtd.promo, last7.promo),
       // Credits are event-specific: carry MTD's as-is, never extrapolate them.
       promoCredit: mtd.promoCredit || 0,
-      netProfit: (() => { const v = scale(mtd.netProfit == null ? null : mtd.netProfit - (mtd.promoCredit || 0), last7.netProfit == null ? null : last7.netProfit - (last7.promoCredit || 0)); return v == null ? null : r2(v + (mtd.promoCredit || 0)); })(),
+      dealFees: mtd.dealFees || 0,
+      netProfit: (() => {
+        const ev = p => (p.promoCredit || 0) - (p.dealFees || 0);
+        const v = scale(mtd.netProfit == null ? null : mtd.netProfit - ev(mtd), last7.netProfit == null ? null : last7.netProfit - ev(last7));
+        return v == null ? null : r2(v + ev(mtd));
+      })(),
       estimated: true, exact: false,
       basis: `MTD + last 7d avg × ${remaining} day${remaining === 1 ? '' : 's'}`,
     };
@@ -250,6 +256,7 @@
         ${feeRow('fees', 'Amazon fees', met.fees == null ? money(null) : est + money(met.fees, { signCost: true }), met.fees > 0 ? '#f87171' : undefined)}
         ${feeRow('cogs', 'Cost of goods', money(met.cogs, { signCost: true }) + (met.cogsOk ? '' : '<span class="text-xs" style="color:var(--text-3)"> ?</span>'), met.cogs > 0 ? '#f87171' : undefined)}
         ${row('Promo', money(met.promo || 0, { signCost: true }), met.promo > 0 ? '#f87171' : undefined)}
+        ${met.dealFees ? row('Event deal fees', money(met.dealFees, { signCost: true }), '#f87171') : ''}
         ${met.promoCredit ? row('Brand promo credits' + (met.promoCreditEstimated ? ' (est.)' : ''), '+' + money(met.promoCredit), '#34d399') : ''}
         ${feeRow('refunds', 'Refund value', money(met.refundAmount, { signCost: true }), met.refundAmount > 0 ? '#f87171' : undefined)}
         ${row('TACOS', met.sales > 0 && met.adSpend > 0 ? (met.adSpend / met.sales * 100).toFixed(2) + '%' : '—')}

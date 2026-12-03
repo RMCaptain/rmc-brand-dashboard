@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RMC Promos</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/style.css" />
+  <script src="/mobile-nav.js" defer></script>
+  <script src="/promo-credits.js"></script>
+</head>
+<body class="min-h-screen">
+
+  <nav class="rmc-nav">
+    <div class="max-w-screen-xl mx-auto px-8 py-5 flex items-center justify-between">
+      <div class="flex items-center gap-6">
+        <a href="/" class="nav-logo">
+          <img src="/rmc-logo.png" alt="RMC" />
+        </a>
+        <div class="flex gap-1">
+          <a href="/" class="nav-link">Dashboard</a>
+          <a href="/brands.html" class="nav-link">Brands</a>
+          <a href="/products.html" class="nav-link">Products</a>
+          <a href="/ppc.html" class="nav-link">PPC</a>
+          <a href="/promos.html" class="nav-link active">Promos</a>
+          <a href="/reports.html" class="nav-link">Reporting</a>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <div class="max-w-screen-xl mx-auto px-6 py-6">
+    <div class="mb-5">
+      <h1 class="text-base font-semibold text-white">Promos</h1>
+      <p class="text-xs mt-1" style="color:var(--text-3)">Brand-funded event discounts and deal fees (Black Friday, Cyber Monday, Prime Day…). Each event's credit and deal fees land in margin on the event days. Amounts are in each marketplace's own currency.</p>
+    </div>
+    <div class="rmc-card">
+      <div class="px-5 py-5" id="promoCreditsBody"><span class="text-sm" style="color:var(--text-2)">Loading…</span></div>
+    </div>
+  </div>
+
+  <script>
+    PromoCredits.init(null, { all: true });
+    const pre = new URLSearchParams(location.search).get('brand');
+    if (pre) { PromoCredits._state.filter.brand = pre; }
+  </script>
+</body>
+</html>

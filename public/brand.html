@@ -34,6 +34,7 @@
           <a href="/brands.html" class="nav-link active">Brands</a>
           <a href="/products.html" class="nav-link">Products</a>
           <a href="/ppc.html" class="nav-link">PPC</a>
+          <a href="/promos.html" class="nav-link">Promos</a>
           <a href="/reports.html" class="nav-link">Reporting</a>
         </div>
       </div>
@@ -279,7 +280,7 @@
             cogsTot += MpScope.toDisplay(m.units * c, m.currency);
           }
           refunds += MpScope.toDisplay(m.code === 'CA' ? (s.refundPostedCad || 0) : m.code === 'US' ? (s.refundPostedUsd || 0) : (m.refundAmount || 0), m.currency);
-          credit += MpScope.toDisplay(m.promoCredit || 0, m.currency);   // brand promo credits (folded into SB netProfit)
+          credit += MpScope.toDisplay(((m.promoCredit || 0) - (m.dealFees || 0)), m.currency);   // promo credits less event deal fees (folded into SB netProfit)
         }
         const rev = skuRev(s), spend = skuSpend(s);
         if (anyActive && allSb) {

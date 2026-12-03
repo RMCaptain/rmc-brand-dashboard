@@ -4184,10 +4184,13 @@ function applyPromoCredits(built, credits) {
     sellableReturns: null, sellableBasis: null, sellablePct: null,
     source: 'amazon', sbDays: 0, flags: {},
   });
-  const add = (m, amount, estimated) => {
-    m.promoCredit = r2((m.promoCredit || 0) + amount);
+  // Event deal fees (fee) are a cost the per-product feed never carries;
+  // the brand's covered share is inside amount. Net = amount - fee.
+  const add = (m, amount, fee, estimated) => {
+    if (amount) m.promoCredit = r2((m.promoCredit || 0) + amount);
+    if (fee) m.dealFees = r2((m.dealFees || 0) + fee);
     if (estimated) m.promoCreditEstimated = true;
-    if (m.netProfit != null) m.netProfit = r2(m.netProfit + amount);
+    if (m.netProfit != null) m.netProfit = r2(m.netProfit + amount - fee);
   };
   for (const bm of Object.values(built.brands)) {
     for (const sku of (bm.skus || [])) {
@@ -4196,10 +4199,10 @@ function applyPromoCredits(built, credits) {
       sku.byMp = sku.byMp || {};
       bm.summary = bm.summary || {};
       bm.summary.byMp = bm.summary.byMp || {};
-      for (const [mp, { amount, estimated }] of Object.entries(c)) {
-        if (!amount) continue;
-        add(sku.byMp[mp] || (sku.byMp[mp] = blank(mp)), amount, estimated);
-        add(bm.summary.byMp[mp] || (bm.summary.byMp[mp] = blank(mp)), amount, estimated);
+      for (const [mp, { amount, feeCost = 0, estimated }] of Object.entries(c)) {
+        if (!amount && !feeCost) continue;
+        add(sku.byMp[mp] || (sku.byMp[mp] = blank(mp)), amount, feeCost, estimated);
+        add(bm.summary.byMp[mp] || (bm.summary.byMp[mp] = blank(mp)), amount, feeCost, estimated);
       }
     }
   }
@@ -6901,19 +6904,22 @@ const FEE_CACHE_MS = 2 * 60 * 1000;
 const promoCredits = require('./sync/promoCredits');
 const PC_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
-function pcBrandContext(brand) {
+function pcBrandContext(brand, ev) {
   const titles = {};
   for (const a of (brand.asins || [])) {
     titles[a] = brand.asinConfig?.[a]?.supplierName?.trim() || brand.asinTitles?.[a] || null;
   }
-  return { asins: brand.asins || [], titles };
+  // Picked-ASIN events read only those ASINs (an ASIN since moved to another
+  // brand still counts — the deal was made on it).
+  const asins = ev?.scope === 'asins' ? (ev.asins || []) : (brand.asins || []);
+  return { asins, titles };
 }
 
 async function pcRecompute(ev) {
   const { brands } = await loadBrands();
   const brand = brands.find(b => b.id === ev.brand_id);
   if (!brand) throw new Error(`brand ${ev.brand_id} not found`);
-  const out = await promoCredits.recomputeEvent(supabase, ev, pcBrandContext(brand));
+  const out = await promoCredits.recomputeEvent(supabase, ev, pcBrandContext(brand, ev));
   clearRangeCache();
   schedulePromoPresetRebuild();
   return out;
@@ -6960,8 +6966,23 @@ function pcEventFields(b, { creating = false } = {}) {
     if (b[k] !== undefined) { if (b[k] && !PC_DATE.test(String(b[k]))) err(`${k} must be YYYY-MM-DD`); f[col] = b[k] || null; }
   }
   if (b.discountPct !== undefined) { const v = Number(b.discountPct); if (!(v >= 0 && v <= 100)) err('discountPct must be 0-100'); f.discount_pct = v; }
+  if (b.scope !== undefined) { if (!['catalog', 'asins'].includes(b.scope)) err('scope must be catalog|asins'); f.scope = b.scope; }
+  if (b.asins !== undefined) f.asins = [...new Set((Array.isArray(b.asins) ? b.asins : String(b.asins || '').split(/[\s,;]+/)).map(a => String(a).trim().toUpperCase()).filter(a => /^[A-Z0-9]{10}$/.test(a)))];
+  if (b.asinPct !== undefined) {
+    const o = {};
+    for (const [a, v] of Object.entries(b.asinPct || {})) {
+      if (v === null || v === '') continue;
+      const n = Number(v); if (!(n >= 0 && n <= 100)) err(`coverage for ${a} must be 0-100`);
+      o[String(a).toUpperCase()] = n;
+    }
+    f.asin_pct = o;
+  }
+  // Deal fees, native currency: % of deal sales, daily base x days, flat per event.
+  const nonNeg = (k, col) => { if (b[k] !== undefined) { const v = Number(b[k] || 0); if (!(v >= 0)) err(`${k} must be >= 0`); f[col] = v; } };
+  nonNeg('feePct', 'fee_pct'); nonNeg('feeDaily', 'fee_daily'); nonNeg('eventFees', 'event_fees');
+  if (b.feeDays !== undefined) { if (b.feeDays === null || b.feeDays === '') f.fee_days = null; else { const v = parseInt(b.feeDays, 10); if (!(v >= 0)) err('feeDays must be >= 0'); f.fee_days = v; } }
+  if (b.feePctCovered !== undefined) f.fee_pct_covered = !!b.feePctCovered;
   if (b.feesCovered !== undefined) f.fees_covered = !!b.feesCovered;
-  if (b.eventFees !== undefined) { const v = Number(b.eventFees || 0); if (!(v >= 0)) err('eventFees must be >= 0'); f.event_fees = v; }
   if (b.cap !== undefined) { if (b.cap === null || b.cap === '') f.cap = null; else { const v = Number(b.cap); if (!(v >= 0)) err('cap must be >= 0'); f.cap = v; } }
   if (b.baseOverrides !== undefined) {
     const o = {};
@@ -6977,15 +6998,50 @@ function pcEventFields(b, { creating = false } = {}) {
   return f;
 }
 
+// Confirmations: dates, coverage %, fee coverage. Each is cleared when the
+// fields it vouches for change, and a claim can't be sent (claimed /
+// deducted) until all three are confirmed with the brand.
+const PC_CONFIRM = {
+  dates: { key: 'confirmDates', cols: ['start_date', 'end_date'] },
+  pct:   { key: 'confirmPct',   cols: ['discount_pct', 'asin_pct', 'scope', 'asins'] },
+  fees:  { key: 'confirmFees',  cols: ['fee_pct', 'fee_pct_covered', 'fee_daily', 'fee_days', 'event_fees', 'fees_covered'] },
+};
+function pcApplyConfirmations(cur, f, body, actor) {
+  const now = new Date().toISOString();
+  for (const [name, { key, cols }] of Object.entries(PC_CONFIRM)) {
+    const changed = cur && cols.some(c => c in f && JSON.stringify(f[c]) !== JSON.stringify(cur[c]));
+    if (body[key] === true) { f[`${name}_confirmed_by`] = actor; f[`${name}_confirmed_at`] = now; }
+    else if (body[key] === false || changed) { f[`${name}_confirmed_by`] = null; f[`${name}_confirmed_at`] = null; }
+  }
+}
+
 function pcValidate(ev) {
   const err = msg => { const e = new Error(msg); e.status = 400; throw e; };
   if (ev.end_date < ev.start_date) err('end must be on or after start');
+  if (ev.scope === 'asins' && !(ev.asins || []).length) err('pick at least one ASIN, or use the entire catalog');
+  if (['claimed', 'deducted'].includes(ev.status)) {
+    const missing = Object.keys(PC_CONFIRM).filter(n => !ev[`${n}_confirmed_at`]);
+    if (missing.length) err(`confirm ${missing.map(n => ({ dates: 'the dates', pct: 'the coverage %', fees: 'the fee coverage' }[n])).join(', ')} with the brand first`);
+  }
   if (ev.baseline_from && ev.baseline_to) {
     if (ev.baseline_to < ev.baseline_from) err('normal-price window: end before start');
     if (ev.baseline_to >= ev.start_date) err('normal-price window must end before the event starts');
   }
   if (ev.status === 'deducted' && ev.actual_amount == null) err('enter the amount the brand deducted before marking it deducted');
 }
+
+// Every brand's events (the Promos page).
+app.get('/api/promo-credits', async (req, res) => {
+  try {
+    const [{ data: rules, error: rErr }, { data: events, error: eErr }] = await Promise.all([
+      supabase.from('promo_credit_rules').select('*'),
+      supabase.from('promo_credit_events').select('*').order('start_date', { ascending: false }),
+    ]);
+    if (rErr || eErr) throw new Error((rErr || eErr).message);
+    const { brands } = await loadBrands();
+    res.json({ rules: rules || [], events: events || [], brands: brands.filter(b => b.id !== 'unknown-brand').map(b => ({ id: b.id, name: b.name })).sort((a, b) => a.name.localeCompare(b.name)) });
+  } catch (e) { console.error('[promo-credits/all]', e.message); res.status(500).json({ error: e.message }); }
+});
 
 app.get('/api/promo-credits/:brandId', async (req, res) => {
   try {
@@ -6994,7 +7050,11 @@ app.get('/api/promo-credits/:brandId', async (req, res) => {
       supabase.from('promo_credit_events').select('*').eq('brand_id', req.params.brandId).order('start_date', { ascending: false }),
     ]);
     if (rErr || eErr) throw new Error((rErr || eErr).message);
-    res.json({ rule: rule || null, events: events || [] });
+    const { brands } = await loadBrands();
+    const brand = brands.find(b => b.id === req.params.brandId);
+    const { titles } = brand ? pcBrandContext(brand) : { titles: {} };
+    res.json({ rule: rule || null, events: events || [], brand: brand ? { id: brand.id, name: brand.name } : null,
+      asins: (brand?.asins || []).map(a => ({ asin: a, title: titles[a] || null })) });
   } catch (e) { console.error('[promo-credits]', e.message); res.status(500).json({ error: e.message }); }
 });
 
@@ -7003,7 +7063,7 @@ app.put('/api/promo-credits/:brandId/rule', async (req, res) => {
     const b = req.body || {};
     const pct = Number(b.discountPct);
     if (!(pct >= 0 && pct <= 100)) return res.status(400).json({ error: 'discountPct must be 0-100' });
-    const row = { brand_id: req.params.brandId, discount_pct: pct, fees_covered: b.feesCovered !== false,
+    const row = { brand_id: req.params.brandId, discount_pct: pct, fees_covered: b.feesCovered !== false, fee_pct_covered: b.feePctCovered !== false,
       notes: String(b.notes || '').slice(0, 2000) || null, updated_by: actorFrom(req), updated_at: new Date().toISOString() };
     const { data, error } = await supabase.from('promo_credit_rules').upsert(row, { onConflict: 'brand_id' }).select('*').single();
     if (error) throw new Error(error.message);
@@ -7023,8 +7083,10 @@ app.post('/api/promo-credits/:brandId/events', async (req, res) => {
     const row = {
       brand_id: req.params.brandId, mp_id: mpId, currency: MPreg.currencyOf(mpId),
       discount_pct: rule?.discount_pct ?? 100, fees_covered: rule?.fees_covered ?? true,
+      fee_pct_covered: rule?.fee_pct_covered ?? true,
       status: 'draft', created_by: actorFrom(req), ...f,
     };
+    pcApplyConfirmations(null, row, req.body || {}, actorFrom(req));
     pcValidate(row);
     const { data: ev, error } = await supabase.from('promo_credit_events').insert(row).select('*').single();
     if (error) throw new Error(error.message);
@@ -7039,6 +7101,7 @@ app.put('/api/promo-credits/events/:id', async (req, res) => {
     if (error) throw new Error(error.message);
     if (!cur) return res.status(404).json({ error: 'event not found' });
     const f = pcEventFields(req.body || {});
+    pcApplyConfirmations(cur, f, req.body || {}, actorFrom(req));
     const next = { ...cur, ...f };
     pcValidate(next);
     const { data: ev, error: uErr } = await supabase.from('promo_credit_events')

@@ -103,7 +103,13 @@ into `promo_credit_daily`; the range builder adds `slice.promoCredit` (native)
 and folds it into Sellerboard `netProfit`; component formulas add it explicitly.
 Drafts re-run after every Sellerboard ingest; a confirmed deduction rescales to
 the real amount. Product costs stay at full invoice price (never net the credit
-into COGS). UI: Promo credits card on brand.html (`public/promo-credits.js`).
+into COGS). v2: scope = entire catalog or picked ASINs; per-ASIN coverage %
+(`asin_pct`); Amazon deal fees (% of deal sales, base fee/day x days, flat per
+event) booked as a cost (`fee_cost` → `slice.dealFees`, the per-product feed
+never carries them) with the covered share in the credit; three confirmations
+(dates, %, fees) required before status claimed/deducted, auto-cleared when
+their fields change. UI: Promos page (`promos.html`, nav) + brand.html card,
+both `public/promo-credits.js`. `GET /api/promo-credits` = every brand.
 
 ## Cron Schedule (in-app, node-cron on Render)
 - 6/9/12 UTC — full SP-API sync

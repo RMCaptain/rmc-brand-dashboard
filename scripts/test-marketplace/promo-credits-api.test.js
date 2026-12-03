@@ -32,12 +32,14 @@ const BASE = `http://127.0.0.1:${PORT}`;
     assert.strictEqual(ca.promoCredit, 7);
     assert.strictEqual(ca.promoCreditEstimated, true);
     assert.strictEqual(ca.source, 'sellerboard');
-    assert.strictEqual(ca.netProfit, 19, 'Sellerboard net 12 + credit 7');
+    assert.strictEqual(ca.dealFees, 2);
+    assert.strictEqual(ca.netProfit, 17, 'Sellerboard net 12 + credit 7 - deal fees 2');
     assert.strictEqual(us.promoCredit, 3, 'out-of-range credit (d30) not counted');
     assert.strictEqual(us.promoCreditEstimated, undefined);
     assert.strictEqual(us.netProfit, null, 'Amazon slice: no SB net to fold into');
     assert.strictEqual(z.summary.byMp[CA].promoCredit, 7);
-    assert.strictEqual(z.summary.byMp[CA].netProfit, 19);
+    assert.strictEqual(z.summary.byMp[CA].netProfit, 17);
+    assert.strictEqual(z.summary.byMp[CA].dealFees, 2);
     assert.strictEqual(z.summary.byMp[US].promoCredit, 3);
     // Untouched brand.
     const a1 = body.brands.acure.skus.find(s => s.asin === 'A1');
@@ -54,8 +56,9 @@ const BASE = `http://127.0.0.1:${PORT}`;
     // CA only: a pure Sellerboard slice → SB net with the credit folded in.
     store.mpFilter = 'CA'; M.state.filter = 'CA';
     let n = M.skuNet(brand, z1);
-    assert.strictEqual(n.netProfit, 19);
+    assert.strictEqual(n.netProfit, 17);
     assert.strictEqual(n.promoCredit, 7);
+    assert.strictEqual(n.dealFees, 2);
     // US only: component math must ADD the credit. Compare against the same
     // sku with the credit stripped.
     store.mpFilter = 'US'; M.state.filter = 'US';
@@ -69,6 +72,11 @@ const BASE = `http://127.0.0.1:${PORT}`;
       assert.strictEqual(withCredit.netProfit, null, 'no fees → still no fake net');
     }
     assert.ok(M.activeSlice({ promoCredit: 5 }), 'a credit-only slice is active');
+    assert.ok(M.activeSlice({ dealFees: 5 }), 'a fee-only slice is active');
+    // Component path subtracts deal fees.
+    const feeSku = JSON.parse(JSON.stringify(stripped)); feeSku.byMp[US].dealFees = 1;
+    const withFee = M.skuNet(brand, feeSku);
+    if (base.netProfit != null) assert.ok(Math.abs(base.netProfit - withFee.netProfit - M.toDisplay(1, 'USD')) < 1e-9, 'deal fees reduce component net');
     console.log('promo credits api: OK');
   } finally { srv.kill(); }
 })().catch(e => { console.error(e); process.exit(1); });

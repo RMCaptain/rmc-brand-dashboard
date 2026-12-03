@@ -145,7 +145,7 @@
   function activeSlice(m) {
     return !!m && ((m.units || 0) !== 0 || (m.sales || 0) !== 0 || (m.adSpend || 0) !== 0
       || (m.fees || 0) !== 0 || (m.refundAmount || 0) !== 0 || (m.promo || 0) !== 0 || (m.netProfit || 0) !== 0
-      || (m.promoCredit || 0) !== 0);
+      || (m.promoCredit || 0) !== 0 || (m.dealFees || 0) !== 0);
   }
   // Marketplaces with activity on a sku's byMp, as codes.
   function activeCodes(byMp) {
@@ -268,7 +268,7 @@
     if (!s) return { rev: 0, units: 0, adSpend: 0, fees: null, feesKnown: false, cogs: 0, cogsOk: true, netProfit: null, estimated: false };
     const hasBy = s.byMp && Object.keys(s.byMp).length;
     if (hasBy) {
-      let fees = 0, feesKnown = false, cogsTot = 0, cogsOk = true, refunds = 0, credit = 0;
+      let fees = 0, feesKnown = false, cogsTot = 0, cogsOk = true, refunds = 0, credit = 0, dealFees = 0;
       let npSb = 0, allSb = true, anyActive = false;
       const rev = sumMp(s.byMp, 'sales') || 0, units = sumMp(s.byMp, 'units') || 0, spend = sumMp(s.byMp, 'adSpend') || 0;
       for (const m of scopedMps(s.byMp)) {
@@ -287,13 +287,14 @@
           cogsTot += toDisplay(m.units * c, m.currency);
         }
         refunds += toDisplay(m.code === 'CA' ? (s.refundPostedCad || 0) : m.code === 'US' ? (s.refundPostedUsd || 0) : (m.refundAmount || 0), m.currency);
-        // Brand promo credits: folded into Sellerboard netProfit server-side,
-        // added explicitly to the component formula below.
+        // Brand promo credits (income) and event deal fees (cost): folded into
+        // Sellerboard netProfit server-side, applied explicitly below.
         credit += toDisplay(m.promoCredit || 0, m.currency);
+        dealFees += toDisplay(m.dealFees || 0, m.currency);
       }
-      if (anyActive && allSb) return { rev, units, adSpend: spend, fees: feesKnown ? fees : null, feesKnown, cogs: cogsTot, cogsOk: true, netProfit: npSb, promoCredit: credit, estimated: false };
-      const netProfit = (feesKnown && cogsOk && cogsTot > 0) ? rev - cogsTot - fees - spend - refunds + credit : null;
-      return { rev, units, adSpend: spend, fees: feesKnown ? fees : null, feesKnown, cogs: cogsTot, cogsOk, netProfit, promoCredit: credit, estimated: !!s.feesEstimated };
+      if (anyActive && allSb) return { rev, units, adSpend: spend, fees: feesKnown ? fees : null, feesKnown, cogs: cogsTot, cogsOk: true, netProfit: npSb, promoCredit: credit, dealFees, estimated: false };
+      const netProfit = (feesKnown && cogsOk && cogsTot > 0) ? rev - cogsTot - fees - spend - refunds + credit - dealFees : null;
+      return { rev, units, adSpend: spend, fees: feesKnown ? fees : null, feesKnown, cogs: cogsTot, cogsOk, netProfit, promoCredit: credit, dealFees, estimated: !!s.feesEstimated };
     }
     // Legacy CAD/USD pair (Today/Yesterday live endpoints).
     const uCa = s.unitsCad ?? s.unitsCa ?? 0, uUs = s.unitsUsd ?? s.unitsUs ?? 0;

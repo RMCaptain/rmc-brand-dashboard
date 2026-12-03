@@ -53,7 +53,7 @@ const T = {
   // Brand promo credits — seeded only for promo-credits-api.test.js (its own
   // stub instance) so every other suite's profit fixtures stay untouched.
   promo_credit_daily: process.env.STUB_PROMO === '1' ? [
-    { event_id: 'e1', date: D3, asin: 'Z1', mp_id: CA, brand_id: 'zellies', currency: 'CAD', amount: 7, estimated: true },
+    { event_id: 'e1', date: D3, asin: 'Z1', mp_id: CA, brand_id: 'zellies', currency: 'CAD', amount: 7, fee_cost: 2, estimated: true },
     { event_id: 'e1', date: D3, asin: 'Z1', mp_id: US, brand_id: 'zellies', currency: 'USD', amount: 3, estimated: false },
     { event_id: 'e1', date: d(30), asin: 'Z1', mp_id: CA, brand_id: 'zellies', currency: 'CAD', amount: 1000, estimated: false },  // outside the range
   ] : [],
@@ -61,10 +61,13 @@ const T = {
     id: 'e1', brand_id: 'zellies', mp_id: CA, currency: 'CAD', name: 'Black Friday / Cyber Monday', start_date: D3, end_date: D3,
     baseline_days: 14, baseline_from: null, baseline_to: null, discount_pct: 100, fees_covered: true, event_fees: 2, cap: null,
     base_overrides: {}, excluded_asins: [], status: 'draft', actual_amount: null, invoice_ref: null, notes: null, draft_total: 7,
+    scope: 'catalog', asins: [], asin_pct: {}, fee_pct: 1, fee_pct_covered: true, fee_daily: 1.52, fee_days: null,
+    dates_confirmed_at: new Date().toISOString(), dates_confirmed_by: 'sarah@example.com',
+    totals: { coveredDiscount: 5, coveredFees: 2, feeCost: 2, feeDays: 1 },
     computed_at: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
     lines: [
-      { asin: 'Z1', title: 'Zellies Mints', units: 3, sales: 30, basePrice: 11.67, baselinePrice: 11.67, baselineUnits: 9, baseSource: 'baseline', eventPrice: 10, discount: 5, promo: 0, excluded: false, credit: 7 },
-      { asin: 'Z2', title: 'Zellies Gum', units: 2, sales: 18, basePrice: null, baselinePrice: null, baselineUnits: 1, baseSource: 'missing', eventPrice: 9, discount: 0, promo: 0, excluded: false, credit: 0 },
+      { asin: 'Z1', title: 'Zellies Mints', units: 3, sales: 30, basePrice: 11.67, baselinePrice: 11.67, baselineUnits: 9, baseSource: 'baseline', eventPrice: 10, discount: 5, promo: 0, excluded: false, pct: 100, pctOverride: false, feeCost: 2, credit: 7 },
+      { asin: 'Z2', title: 'Zellies Gum', units: 2, sales: 18, basePrice: null, baselinePrice: null, baselineUnits: 1, baseSource: 'missing', eventPrice: 9, discount: 0, promo: 0, excluded: false, pct: 50, pctOverride: true, feeCost: 0, credit: 0 },
     ],
   }] : [],
   daily_brand_ads: [

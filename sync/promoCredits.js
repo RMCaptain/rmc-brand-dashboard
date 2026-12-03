@@ -49,28 +49,61 @@ function baselineWindow(ev) {
   return { from: addDays(ev.start_date, -days), to: addDays(ev.start_date, -1) };
 }
 
+/** Inclusive day count of an event. */
+function eventDays(ev) {
+  return Math.max(1, Math.round((Date.parse(ev.end_date + 'T00:00:00Z') - Date.parse(ev.start_date + 'T00:00:00Z')) / 86400000) + 1);
+}
+
+// Round each row to cents and put the residual on the largest row, so the
+// rows always sum to the exact total (a confirmed C$100 deduction lands as
+// C$100.00, not C$100.01).
+function centsExact(values) {
+  const target = r2(values.reduce((s, v) => s + v, 0));
+  const out = values.map(r2);
+  const residual = r2(target - out.reduce((s, v) => s + v, 0));
+  if (residual && out.length) {
+    let k = 0;
+    for (let i = 1; i < out.length; i++) if (Math.abs(out[i]) > Math.abs(out[k])) k = i;
+    out[k] = r2(out[k] + residual);
+  }
+  return out;
+}
+
 /**
  * Pure draft calculation.
- * @param ev    event row (start_date, end_date, baseline_days, discount_pct,
- *              fees_covered, event_fees, cap, base_overrides, excluded_asins,
- *              status, actual_amount)
+ * @param ev    event row: start_date, end_date, baseline window, scope
+ *              ('catalog' | 'asins') + asins, discount_pct + asin_pct
+ *              overrides, base_overrides, excluded_asins, cap, deal fees
+ *              (fee_pct of deal sales, fee_daily x fee_days, event_fees =
+ *              flat per event) with fee_pct_covered / fees_covered (base
+ *              fees), status, actual_amount
  * @param rows  [{ date, asin, units, sales, promo }] covering baseline + event
- * @returns { lines, daily: [{date, asin, amount}], totals }
+ * @returns { lines, daily: [{date, asin, amount, feeCost}], totals }
+ *
+ * Deal fees are a real Amazon cost that the per-product feed never carries,
+ * so the event books them as a cost (feeCost) AND credits the share the brand
+ * covers. Covered or not, margin ends up right.
  */
 function computeEvent(ev, rows, { titles = {} } = {}) {
   const { from: bFrom, to: bTo } = baselineWindow(ev);
   const excluded = new Set((ev.excluded_asins || []).map(a => String(a).toUpperCase()));
+  const scoped = ev.scope === 'asins' ? new Set((ev.asins || []).map(a => String(a).toUpperCase())) : null;
   const overrides = {};
   for (const [a, v] of Object.entries(ev.base_overrides || {})) {
     if (v != null && v !== '' && Number(v) > 0) overrides[a.toUpperCase()] = Number(v);
   }
-  const pct = Math.max(0, Math.min(100, num(ev.discount_pct ?? 100))) / 100;
+  const clampPct = v => Math.max(0, Math.min(100, num(v))) / 100;
+  const pct = clampPct(ev.discount_pct ?? 100);
+  const asinPct = {};
+  for (const [a, v] of Object.entries(ev.asin_pct || {})) {
+    if (v != null && v !== '' && Number.isFinite(Number(v))) asinPct[a.toUpperCase()] = clampPct(v);
+  }
 
   const base = {};      // asin -> { units, sales }
   const evDays = {};    // asin -> date -> { units, sales, promo }
   for (const r of rows || []) {
     const asin = String(r.asin || '').toUpperCase();
-    if (!asin) continue;
+    if (!asin || (scoped && !scoped.has(asin))) continue;
     const units = num(r.units), sales = num(r.sales), promo = num(r.promo);
     if (r.date >= bFrom && r.date <= bTo) {
       if (units > 0 && sales > 0) {
@@ -84,15 +117,18 @@ function computeEvent(ev, rows, { titles = {} } = {}) {
       e.units += units; e.sales += sales; e.promo += promo;
     }
   }
+  // Picked ASINs with no event sales still show (zero line) so the team sees them.
+  if (scoped) for (const a of scoped) if (!evDays[a]) evDays[a] = {};
 
   const lines = [];
-  const alloc = [];   // { date, asin, given, sales } — pre-pct, pre-fees
+  const alloc = [];   // { date, asin, given, sales, pct }
   for (const [asin, days] of Object.entries(evDays)) {
     const b = base[asin];
     const calcBase = b && b.units >= MIN_BASE_UNITS ? b.sales / b.units : null;
     const basePrice = overrides[asin] ?? calcBase;
     const baseSource = overrides[asin] != null ? 'override' : calcBase != null ? 'baseline' : 'missing';
     const isExcluded = excluded.has(asin);
+    const linePct = asinPct[asin] ?? pct;
     let units = 0, sales = 0, discount = 0, promo = 0;
     for (const [date, e] of Object.entries(days)) {
       units += e.units; sales += e.sales; promo += e.promo;
@@ -102,7 +138,7 @@ function computeEvent(ev, rows, { titles = {} } = {}) {
         if (dpu > basePrice * NOISE_PCT) disc = dpu * e.units;
       }
       discount += disc;
-      if (!isExcluded) alloc.push({ date, asin, given: disc + e.promo, sales: e.sales });
+      if (!isExcluded) alloc.push({ date, asin, given: disc + e.promo, sales: e.sales, pct: linePct });
     }
     lines.push({
       asin, title: titles[asin] || null, units, sales: r2(sales),
@@ -111,18 +147,27 @@ function computeEvent(ev, rows, { titles = {} } = {}) {
       baselineUnits: b ? b.units : 0, baseSource,
       eventPrice: units > 0 ? r2(sales / units) : null,
       discount: r2(discount), promo: r2(promo), excluded: isExcluded,
-      credit: 0,
+      pct: r2(linePct * 100), pctOverride: asinPct[asin] != null,
+      feeCost: 0, credit: 0,
     });
   }
 
-  // Discount share, then the fee share (weighted by what was given away, or
-  // by sales when nothing was), then the cap.
-  const givenTotal = alloc.reduce((s, a) => s + a.given, 0);
+  // Deal fees (native currency): % of deal sales lands on each row's sales;
+  // base fees (daily x days + flat per event) spread by sales.
   const salesTotal = alloc.reduce((s, a) => s + a.sales, 0);
-  const fees = ev.fees_covered ? Math.max(0, num(ev.event_fees)) : 0;
+  const feePct = Math.max(0, num(ev.fee_pct)) / 100;
+  const days = ev.fee_days != null && ev.fee_days !== '' ? Math.max(0, parseInt(ev.fee_days, 10) || 0) : eventDays(ev);
+  const baseFees = Math.max(0, num(ev.fee_daily)) * days + Math.max(0, num(ev.event_fees));
+  const pctCovered = ev.fee_pct_covered !== false;
+  const baseCovered = ev.fees_covered !== false;
   for (const a of alloc) {
-    const w = givenTotal > 0 ? a.given / givenTotal : salesTotal > 0 ? a.sales / salesTotal : 0;
-    a.amount = pct * a.given + fees * w;
+    const w = salesTotal > 0 ? a.sales / salesTotal : (alloc.length ? 1 / alloc.length : 0);
+    a.pctFee = feePct * a.sales;
+    a.baseFee = baseFees * w;
+    a.feeCost = a.pctFee + a.baseFee;
+    a.coveredDiscount = a.pct * a.given;
+    a.coveredFees = (pctCovered ? a.pctFee : 0) + (baseCovered ? a.baseFee : 0);
+    a.amount = a.coveredDiscount + a.coveredFees;
   }
   const uncapped = alloc.reduce((s, a) => s + a.amount, 0);
   const cap = ev.cap != null && ev.cap !== '' && Number(ev.cap) >= 0 ? Number(ev.cap) : null;
@@ -130,32 +175,32 @@ function computeEvent(ev, rows, { titles = {} } = {}) {
   for (const a of alloc) a.amount *= capFactor;
   const draftTotal = alloc.reduce((s, a) => s + a.amount, 0);
 
-  // Confirmed deduction: the real number replaces the draft, spread the same
-  // way (by sales if the draft found nothing to spread on).
+  // Confirmed deduction: the real number replaces the draft credit, spread
+  // the same way (by sales if the draft found nothing to spread on). Fee
+  // cost is Amazon's charge either way and does not move.
   const confirmed = ev.status === 'deducted' && ev.actual_amount != null && ev.actual_amount !== '';
   if (confirmed) {
     const actual = num(ev.actual_amount);
     if (draftTotal > 0) for (const a of alloc) a.amount *= actual / draftTotal;
-    else for (const a of alloc) a.amount = salesTotal > 0 ? actual * a.sales / salesTotal : 0;
+    else for (const a of alloc) a.amount = salesTotal > 0 ? actual * a.sales / salesTotal : (alloc.length ? actual / alloc.length : 0);
   }
 
-  // Cents per allocation row; the rounding residual goes on the largest row
-  // so the rows always sum to the exact total (a confirmed C$100 deduction
-  // must land as C$100.00, not C$100.01).
-  const target = r2(alloc.reduce((s, a) => s + a.amount, 0));
-  const daily = alloc.map(a => ({ date: a.date, asin: a.asin, amount: r2(a.amount) }));
-  const residual = r2(target - daily.reduce((s, d) => s + d.amount, 0));
-  if (residual && daily.length) {
-    const big = daily.reduce((m, d) => (Math.abs(d.amount) > Math.abs(m.amount) ? d : m), daily[0]);
-    big.amount = r2(big.amount + residual);
-  }
+  const amounts = centsExact(alloc.map(a => a.amount));
+  const fees = centsExact(alloc.map(a => a.feeCost));
+  const daily = alloc.map((a, i) => ({ date: a.date, asin: a.asin, amount: amounts[i], feeCost: fees[i] }));
   const byAsin = {};
-  for (const d of daily) byAsin[d.asin] = (byAsin[d.asin] || 0) + d.amount;
-  for (const l of lines) l.credit = r2(byAsin[l.asin] || 0);
+  for (const d of daily) {
+    const t = byAsin[d.asin] || (byAsin[d.asin] = { credit: 0, fee: 0 });
+    t.credit += d.amount; t.fee += d.feeCost;
+  }
+  for (const l of lines) { l.credit = r2(byAsin[l.asin]?.credit || 0); l.feeCost = r2(byAsin[l.asin]?.fee || 0); }
   lines.sort((x, y) => y.credit - x.credit || y.sales - x.sales);
-  for (let i = daily.length - 1; i >= 0; i--) if (daily[i].amount === 0) daily.splice(i, 1);
+  for (let i = daily.length - 1; i >= 0; i--) if (daily[i].amount === 0 && daily[i].feeCost === 0) daily.splice(i, 1);
 
   const inc = lines.filter(l => !l.excluded);
+  const sumA = k => alloc.reduce((s, a) => s + a[k], 0);
+  const creditTotal = r2(daily.reduce((s, d) => s + d.amount, 0));
+  const feeCostTotal = r2(daily.reduce((s, d) => s + d.feeCost, 0));
   return {
     lines,
     daily,
@@ -164,11 +209,16 @@ function computeEvent(ev, rows, { titles = {} } = {}) {
       sales: r2(inc.reduce((s, l) => s + l.sales, 0)),
       discount: r2(inc.reduce((s, l) => s + l.discount, 0)),
       promo: r2(inc.reduce((s, l) => s + l.promo, 0)),
-      coveredDiscount: r2(pct * givenTotal * capFactor),
-      fees: r2(fees * capFactor),
+      coveredDiscount: r2(sumA('coveredDiscount') * capFactor),
+      feeDays: days,
+      pctFees: r2(sumA('pctFee')),
+      baseFees: r2(sumA('baseFee')),
+      feeCost: feeCostTotal,
+      coveredFees: r2(sumA('coveredFees') * capFactor),
       capped: capFactor < 1,
       draftTotal: r2(draftTotal),
-      creditTotal: r2(daily.reduce((s, d) => s + d.amount, 0)),
+      creditTotal,
+      netEffect: r2(creditTotal - feeCostTotal),
       confirmed,
       needsBase: lines.filter(l => l.baseSource === 'missing' && !l.excluded && l.units > 0).map(l => l.asin),
     },
@@ -224,6 +274,7 @@ async function recomputeEvent(supabase, ev, { asins, titles } = {}) {
   const result = computeEvent(ev, rows, { titles });
   const patch = {
     lines: result.lines,
+    totals: result.totals,
     draft_total: result.totals.draftTotal,
     computed_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
@@ -235,7 +286,7 @@ async function recomputeEvent(supabase, ev, { asins, titles } = {}) {
   const estimated = !result.totals.confirmed;
   const dailyRows = result.daily.map(d => ({
     event_id: ev.id, date: d.date, asin: d.asin, mp_id: ev.mp_id, brand_id: ev.brand_id,
-    currency: ev.currency, amount: d.amount, estimated,
+    currency: ev.currency, amount: d.amount, fee_cost: d.feeCost, estimated,
   }));
   for (let i = 0; i < dailyRows.length; i += 500) {
     const { error: insErr } = await supabase.from('promo_credit_daily').insert(dailyRows.slice(i, i + 500));
@@ -252,17 +303,18 @@ async function recomputeEvent(supabase, ev, { asins, titles } = {}) {
 async function loadCreditsForRange(supabase, from, to) {
   try {
     const rows = await readAll(() => supabase.from('promo_credit_daily')
-      .select('date,asin,mp_id,amount,estimated,event_id')
+      .select('date,asin,mp_id,amount,fee_cost,estimated,event_id')
       .gte('date', from).lte('date', to)
       .order('date', { ascending: true }).order('event_id', { ascending: true }).order('asin', { ascending: true }));
     const out = {};
     for (const r of rows) {
       const a = (out[r.asin] || (out[r.asin] = {}));
-      const m = a[r.mp_id] || (a[r.mp_id] = { amount: 0, estimated: false });
+      const m = a[r.mp_id] || (a[r.mp_id] = { amount: 0, feeCost: 0, estimated: false });
       m.amount += num(r.amount);
+      m.feeCost += num(r.fee_cost);
       if (r.estimated) m.estimated = true;
     }
-    for (const a of Object.values(out)) for (const m of Object.values(a)) m.amount = r2(m.amount);
+    for (const a of Object.values(out)) for (const m of Object.values(a)) { m.amount = r2(m.amount); m.feeCost = r2(m.feeCost); }
     return out;
   } catch (e) {
     if (!/does not exist|schema cache/i.test(e.message)) console.warn('[PromoCredits] range read failed:', e.message);
@@ -277,22 +329,28 @@ function claimCsv(ev, brandName) {
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const cur = ev.currency;
+  const t = ev.totals || {};
+  const yes = b => (b === false ? 'not covered' : 'covered');
   const out = [
     [`${brandName || ev.brand_id} - ${ev.name}`],
-    [`Event ${ev.start_date} to ${ev.end_date}`, `Currency ${cur}`, `Coverage ${num(ev.discount_pct)}% of discount`, ev.fees_covered ? 'Event fees covered' : 'Event fees not covered'],
+    [`Event ${ev.start_date} to ${ev.end_date}`, `Currency ${cur}`, `Scope ${ev.scope === 'asins' ? 'selected ASINs' : 'entire catalog'}`, `Coverage ${num(ev.discount_pct)}% of discount (per-ASIN overrides below)`],
+    [`Deal fees: ${num(ev.fee_pct)}% of deal sales (${yes(ev.fee_pct_covered)})`, `${num(ev.fee_daily)}/day x ${t.feeDays ?? ''} days + ${num(ev.event_fees)} flat (${yes(ev.fees_covered)})`],
     [],
-    ['ASIN', 'Product', 'Units', 'Sales', 'Normal price', 'Avg event price', 'Discount given', 'Promotions', 'Credit'],
+    ['ASIN', 'Product', 'Units', 'Sales', 'Normal price', 'Avg event price', 'Discount given', 'Promotions', 'Covered %', 'Deal fees', 'Credit'],
   ];
-  for (const l of (ev.lines || []).filter(l => !l.excluded && (l.credit || l.discount || l.promo))) {
-    out.push([l.asin, l.title || '', l.units, l.sales.toFixed(2), l.basePrice != null ? l.basePrice.toFixed(2) : '', l.eventPrice != null ? l.eventPrice.toFixed(2) : '', l.discount.toFixed(2), l.promo.toFixed(2), l.credit.toFixed(2)]);
+  for (const l of (ev.lines || []).filter(l => !l.excluded && (l.credit || l.discount || l.promo || l.feeCost))) {
+    out.push([l.asin, l.title || '', l.units, l.sales.toFixed(2), l.basePrice != null ? l.basePrice.toFixed(2) : '', l.eventPrice != null ? l.eventPrice.toFixed(2) : '',
+      l.discount.toFixed(2), l.promo.toFixed(2), l.pct ?? num(ev.discount_pct), (l.feeCost || 0).toFixed(2), l.credit.toFixed(2)]);
   }
   const sum = k => (ev.lines || []).filter(l => !l.excluded).reduce((s, l) => s + (l[k] || 0), 0);
+  const row = (label, v) => out.push([label, '', '', '', '', '', '', '', '', '', num(v).toFixed(2)]);
   out.push([]);
   out.push(['Total discount given', '', '', '', '', '', sum('discount').toFixed(2), sum('promo').toFixed(2)]);
-  if (ev.fees_covered && num(ev.event_fees) > 0) out.push(['Event fees', '', '', '', '', '', '', '', num(ev.event_fees).toFixed(2)]);
-  if (ev.cap != null) out.push(['Cap', '', '', '', '', '', '', '', num(ev.cap).toFixed(2)]);
-  out.push(['Total claim', '', '', '', '', '', '', '', num(ev.draft_total).toFixed(2)]);
-  if (ev.status === 'deducted' && ev.actual_amount != null) out.push([`Deducted${ev.invoice_ref ? ' on invoice ' + ev.invoice_ref : ''}`, '', '', '', '', '', '', '', num(ev.actual_amount).toFixed(2)]);
+  if (t.coveredDiscount != null) row('Discount covered', t.coveredDiscount);
+  if (t.feeCost) { row('Deal fees charged', t.feeCost); row('Deal fees covered', t.coveredFees || 0); }
+  if (ev.cap != null) row('Cap', ev.cap);
+  row('Total claim', ev.draft_total);
+  if (ev.status === 'deducted' && ev.actual_amount != null) row(`Deducted${ev.invoice_ref ? ' on invoice ' + ev.invoice_ref : ''}`, ev.actual_amount);
   return out.map(r => r.map(esc).join(',')).join('\n') + '\n';
 }
 
