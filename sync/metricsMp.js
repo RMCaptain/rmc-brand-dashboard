@@ -153,7 +153,9 @@ function trafficRows(date, stByMp, asinBrand) {
     for (const [asin, d] of Object.entries(byAsin || {})) {
       const sessions = num(d.sessions), pageViews = num(d.pageViews);
       const buyBox = Number.isFinite(d.buyBox) ? d.buyBox : null;
-      if (sessions === 0 && pageViews === 0 && buyBox == null) continue;
+      // No traffic → the buy box % is meaningless (an immature report returns
+      // 0% with zero sessions). Write nothing; absence reads as "no data".
+      if (sessions === 0 && pageViews === 0) continue;
       rows.push({ date, asin, mp_id: mpId, currency: mp.currency,
                   brand_id: asinBrand[asin] || 'unknown-brand',
                   sessions, page_views: pageViews, buy_box_pct: buyBox });

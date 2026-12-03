@@ -84,7 +84,11 @@ async function refreshTrafficDay(supabase, date, { tag = 'TrafficRefresh', asinB
   const byMp = await fetchDayTraffic(date, { marketplaceIds });
   const mpIds = Object.keys(byMp);
   const asinCount = new Set(mpIds.flatMap(mp => Object.keys(byMp[mp]))).size;
-  const anyBuyBox = mpIds.some(mp => Object.values(byMp[mp]).some(d => d.buyBox != null));
+  // An immature day can come back with buyBoxPercentage = 0 on every ASIN and
+  // zero sessions everywhere (seen on UK, Dec 2 2026) — that is "not posted
+  // yet", not a real 0% buy box. Require a real buy box AND some traffic.
+  const anyBuyBox = mpIds.some(mp => Object.values(byMp[mp]).some(d => d.buyBox != null))
+    && mpIds.some(mp => Object.values(byMp[mp]).some(d => (Number(d.sessions) || 0) > 0 || (Number(d.pageViews) || 0) > 0));
   // If the re-pull STILL has no buy box, Amazon hasn't posted it yet — leave
   // the day exactly as it is rather than rewriting good sessions with the
   // same hole. The next sync tries again.
