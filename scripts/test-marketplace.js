@@ -47,6 +47,7 @@ function run(label, file, args = []) {
     ['orders day-write shrink guard', 'day-write-guard.test.js'],
     ['brand promo credits math', 'promo-credits.test.js'],
     ['promo credits in range payload', 'promo-credits-api.test.js'],
+    ['degraded build never cached', 'degraded-build.test.js'],
   ]) if (!run(label, path.join(DIR, file))) failures++;
 
   // Stub server for the API + page checks

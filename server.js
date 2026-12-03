@@ -2643,7 +2643,12 @@ async function fetchSellerboardRows(fromDate, toDate) {
     );
   } catch (e) {
     console.warn('[Sellerboard] rows unavailable for resolver — Amazon-only numbers:', e.message);
-    return [];
+    // Flag the failure so a degraded build is never cached or baked into
+    // presets (2026-12-03: a schema-cache reload blip served Amazon-only
+    // money app-wide from the 30-min range cache).
+    const out = [];
+    Object.defineProperty(out, 'failed', { value: true });
+    return out;
   }
   return rows;
 }
@@ -4151,6 +4156,10 @@ async function buildBrandMetricsForRange(from, to, presetKey = null, { fresh = f
     // bounded by data arrival, not the clock.
     const buildMs = Date.now() - t0;
     const ttl = buildMs > 15000 ? 30 * 60 * 1000 : RANGE_TTL_MS;
+    if (built?.degraded?.length) {
+      console.warn(`[Metrics] ${from}..${to}: degraded build (${built.degraded.join(', ')} unavailable) — not cached`);
+      return built;
+    }
     rangeCache.set(cacheKey, { data: structuredClone(built), at: Date.now(), ttl });
     if (rangeCache.size > 40) rangeCache.delete(rangeCache.keys().next().value);
     return built;
@@ -4211,6 +4220,7 @@ function applyPromoCredits(built, credits) {
 
 async function buildBrandMetricsForRangeCore(from, to, presetKey = null) {
   const [{ brands }, pm] = await Promise.all([loadBrands(), loadPresetMetrics()]);
+  const degraded = [];   // source reads that failed during this build (see payload.degraded)
 
     // ── The four range scans run CONCURRENTLY, each wave-paginated via
     // pagedScan. They used to run one after another, one 1000-row page per
@@ -4258,7 +4268,7 @@ async function buildBrandMetricsForRangeCore(from, to, presetKey = null) {
         }
       },
       { maxRows: 600000, label: 'daily_metrics_mp traffic' }
-    ).catch(e => console.warn('[Metrics] daily_metrics_mp traffic read failed (blended traffic only):', e.message));
+    ).catch(e => { degraded.push('traffic'); console.warn('[Metrics] daily_metrics_mp traffic read failed (blended traffic only):', e.message); });
 
     // Per-ASIN posted fees + Sellerboard rows for the resolver, fetched
     // alongside the two scans above.
@@ -4268,6 +4278,7 @@ async function buildBrandMetricsForRangeCore(from, to, presetKey = null) {
       wideScan,
       trafficScan,
     ]);
+    if (sbRows.failed) degraded.push('sellerboard');
     const mpTrafficOf = (asin, mp) => {
       const tr = trafficByAsin[asin]?.[mp];
       if (!tr) return null;
@@ -4779,6 +4790,8 @@ async function buildBrandMetricsForRangeCore(from, to, presetKey = null) {
       // rows before 2026-05-08 predate the 7d backfill and fall back to 14d
       // per row, so ranges touching that boundary are 'mixed'.
       adAttribution: to < AD_ATTR_7D_SINCE ? '14d' : (from < AD_ATTR_7D_SINCE ? 'mixed' : '7d'),
+      // A source read failed mid-build: served once, never cached or baked.
+      ...(degraded.length ? { degraded } : {}),
     };
 }
 
@@ -4822,6 +4835,10 @@ async function rebuildPresetSummariesFromDaily(tag = 'PresetRebuild') {
     // fresh: the rebuild runs right after sync writes — a cached range here
     // would bake up-to-2-min-stale data into the presets everyone reads.
     const built = await buildBrandMetricsForRange(from, to, presetKey, { fresh: true });
+    if (built.degraded?.includes('sellerboard')) {
+      console.warn(`[${tag}] ${presetKey}: Sellerboard rows unavailable — keeping the previous preset rather than baking Amazon-only money`);
+      continue;
+    }
     const existingPreset = existingPm.presets?.[presetKey] || { brands: {} };
     const mergedBrands = {};
 
