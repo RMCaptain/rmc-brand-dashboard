@@ -256,6 +256,11 @@ nav, main, div, section, form { position: relative; z-index: 1; }
   font-family: 'Inter', sans-serif;
 }
 .rmc-input:focus { border-color: var(--brand); }
+/* Native dropdown lists and date pickers follow the dark theme. Without
+   this, a <select class="rmc-input"> opened a white list with the inherited
+   near-white text: unreadable (Promos brand picker, 2026-12-03). */
+.rmc-input { color-scheme: dark; }
+select.rmc-input option { background: #0D1120; color: #e2e8f0; }
 
 .rmc-select {
   background: var(--bg-input);
