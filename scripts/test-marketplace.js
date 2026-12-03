@@ -45,6 +45,8 @@ function run(label, file, args = []) {
     ['settlement / fee-preview readers', 'settlements.test.js'],
     ['pending-order price ladder', 'estimate-day.test.js'],
     ['orders day-write shrink guard', 'day-write-guard.test.js'],
+    ['brand promo credits math', 'promo-credits.test.js'],
+    ['promo credits in range payload', 'promo-credits-api.test.js'],
   ]) if (!run(label, path.join(DIR, file))) failures++;
 
   // Stub server for the API + page checks

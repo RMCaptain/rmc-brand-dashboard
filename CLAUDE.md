@@ -58,6 +58,11 @@ GET  /api/reconciliation            Amazon vs Sellerboard ledger (?from&to&scope
 POST /api/digest/weekly             WoW per-brand Slack digest (cron Mon 13:00 UTC; ?dry=1 previews)
 POST /api/digest/margin-guard       7d vs prior-28d margin/TACOS anomaly check (cron daily 13:30 UTC, posts only on anomalies; ?dry=1; MG_* env tunes thresholds)
 GET  /api/cogs-gaps                 missing-Sellerboard-cost worklist, 30d revenue-ranked (admin.html section + weekly digest footer)
+GET  /api/promo-credits/:brandId    brand promo credit terms + events
+PUT  /api/promo-credits/:brandId/rule   negotiated terms (admin)
+POST /api/promo-credits/:brandId/events create + draft an event (mp, start, end, baselineFrom/To, eventFees, cap)
+PUT  /api/promo-credits/events/:id  edit / overrides / status draft|claimed|deducted (+actualAmount, invoiceRef) → recalculates
+GET  /api/promo-credits/events/:id/claim.csv   claim sheet for the brand
 ```
 
 ## Sellerboard (external reference)
@@ -87,6 +92,18 @@ beyond rounding means an unmapped ASIN — check the unknown-brand alert.
 converted to native at ingest): `sync/cogsSb.js` refreshes per-ASIN unit
 costs into `brand.cogsSb` after every feed sync; manual entries are
 fallback only. Inbound transportation rides `amazon_fees`, never COGS.
+
+## Brand promo credits
+Brands reimburse event discounts + event fees as a deduction on the next due
+invoice (terms negotiated per brand). `sync/promoCredits.js` drafts each event:
+(normal price - event-day price) x units + Sellerboard promo value, x coverage %,
++ event fees, capped; normal price = avg realized price over the event's
+normal-price window (default 14 days before). Allocated per ASIN per event day
+into `promo_credit_daily`; the range builder adds `slice.promoCredit` (native)
+and folds it into Sellerboard `netProfit`; component formulas add it explicitly.
+Drafts re-run after every Sellerboard ingest; a confirmed deduction rescales to
+the real amount. Product costs stay at full invoice price (never net the credit
+into COGS). UI: Promo credits card on brand.html (`public/promo-credits.js`).
 
 ## Cron Schedule (in-app, node-cron on Render)
 - 6/9/12 UTC — full SP-API sync

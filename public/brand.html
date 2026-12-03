@@ -13,6 +13,7 @@
   <script src="/period-cards.js"></script>
   <script src="/fee-breakdown.js"></script>
   <script src="/sku-detail.js"></script>
+  <script src="/promo-credits.js"></script>
   <style>
     #salesPopup, #inventoryPopup { pointer-events: none; transition: opacity 0.1s ease; }
     .asin-remove-btn { opacity: 0; transition: opacity 0.15s ease; }
@@ -152,6 +153,16 @@
       </div>
     </div>
 
+    <!-- Brand promo credits — brand-funded event discounts (Mike, 2026-12-03).
+         Rendered by /promo-credits.js; credit lands in margin on event days. -->
+    <div class="rmc-card mt-6" id="promoCreditsCard">
+      <div class="px-5 py-4 flex items-center justify-between" style="border-bottom:1px solid var(--border)">
+        <h2 class="text-sm font-semibold" style="color:var(--text)">Promo credits</h2>
+        <span class="text-xs" style="color:var(--text-3)">Brand-funded event discounts, added to margin on the event days</span>
+      </div>
+      <div class="px-5 py-4" id="promoCreditsBody"><span class="text-sm" style="color:var(--text-2)">Loading…</span></div>
+    </div>
+
     <!-- Portal Access — team-side management of this brand's portal logins.
          Create a contact → copy the one-time invite link → send it; the brand
          sets their own password on first visit. -->
@@ -246,7 +257,7 @@
         // Sellerboard, its per-slice net profit IS the number — it already
         // nets promos and refund costs the component formula never saw
         // (pages ran ~C$70-100/brand/week under SB, and UK broke entirely).
-        let fees = 0, feesKnown = false, cogsTot = 0, cogsOk = true, refunds = 0;
+        let fees = 0, feesKnown = false, cogsTot = 0, cogsOk = true, refunds = 0, credit = 0;
         let npSb = 0, allSb = true, anyActive = false;
         for (const m of MpScope.scopedMps(s.byMp)) {
           const legacyFees = m.code === 'CA' ? s.feesCad : m.code === 'US' ? s.feesUsd : null;
@@ -268,13 +279,14 @@
             cogsTot += MpScope.toDisplay(m.units * c, m.currency);
           }
           refunds += MpScope.toDisplay(m.code === 'CA' ? (s.refundPostedCad || 0) : m.code === 'US' ? (s.refundPostedUsd || 0) : (m.refundAmount || 0), m.currency);
+          credit += MpScope.toDisplay(m.promoCredit || 0, m.currency);   // brand promo credits (folded into SB netProfit)
         }
         const rev = skuRev(s), spend = skuSpend(s);
         if (anyActive && allSb) {
           const margin = rev > 0 ? npSb / rev * 100 : null;
           return { fees: feesKnown ? fees : null, netProfit: npSb, margin, estimated: false, cogs: cogsTot, cogsOk: true };
         }
-        const netProfit = (feesKnown && cogsOk && cogsTot > 0) ? rev - cogsTot - fees - spend - refunds : null;
+        const netProfit = (feesKnown && cogsOk && cogsTot > 0) ? rev - cogsTot - fees - spend - refunds + credit : null;
         const margin = netProfit != null && rev > 0 ? netProfit / rev * 100 : null;
         return { fees: feesKnown ? fees : null, netProfit, margin, estimated: !!s.feesEstimated, cogs: cogsTot, cogsOk };
       }
@@ -1214,6 +1226,10 @@
 
     loadBrand();
     loadPortalUsers();
+    if (window.PromoCredits) {
+      PromoCredits.onChange = () => loadBrand();   // a new/changed credit moves margin: refetch ranges
+      PromoCredits.init(brandId);
+    }
   </script>
 
   <!-- Sales popup -->

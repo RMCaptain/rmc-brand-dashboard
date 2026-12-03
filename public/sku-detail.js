@@ -52,6 +52,7 @@ window.SkuDetail = (() => {
       ['Refund cost', cost(refundValue)],
       ['Amazon fees', n.fees != null ? cost(n.fees, n.estimated) : dash()],
       ['Cost of goods', n.cogs > 0 ? cost(n.cogs) : dash()],
+      ...(n.promoCredit ? [['Brand promo credits', gain(n.promoCredit)]] : []),
       ['Gross profit', gain(n.netProfit, n.estimated)],
       ['Net profit', gain(n.netProfit, n.estimated), true],
       ['Estimated payout', payout != null ? plain((n.estimated ? '~' : '') + M.fmt(payout)) : dash()],

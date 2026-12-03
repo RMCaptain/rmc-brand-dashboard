@@ -305,7 +305,7 @@
             // sum their per-slice net profit directly (nets promos + refund
             // costs the component formula misses). Component math is the
             // fallback for mixed/Amazon slices.
-            let feesTot = 0, feesKnown = false, cogsTot = 0, cogsOk = true, refunds = 0;
+            let feesTot = 0, feesKnown = false, cogsTot = 0, cogsOk = true, refunds = 0, credit = 0;
             let npSb = 0, allSb = true, anyActive = false;
             for (const m of mps) {
               const legacyFees = m.code === 'CA' ? s.feesCad : m.code === 'US' ? s.feesUsd : null;
@@ -330,10 +330,11 @@
                 cogsTot += MpScope.toDisplay(m.units * c, m.currency);
               }
               refunds += MpScope.toDisplay(m.code === 'CA' ? (s.refundPostedCad || 0) : m.code === 'US' ? (s.refundPostedUsd || 0) : (m.refundAmount || 0), m.currency);
+              credit += MpScope.toDisplay(m.promoCredit || 0, m.currency);   // brand promo credits (folded into SB netProfit)
             }
             fees = feesKnown ? feesTot : null;
             netProfit = (anyActive && allSb) ? npSb
-              : (feesKnown && cogsOk && cogsTot > 0) ? revDisp - cogsTot - fees - spendDisp - refunds : null;
+              : (feesKnown && cogsOk && cogsTot > 0) ? revDisp - cogsTot - fees - spendDisp - refunds + credit : null;
             marketplaces = MpScope.activeCodes(s.byMp);
             flags = MpScope.scopedFlags(s.byMp);
             source = MpScope.sourceOf(s.byMp);

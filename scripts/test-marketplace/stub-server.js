@@ -50,6 +50,23 @@ const T = {
     { date: D3, mp_id: UK, asin: 'Z1', sku: 'Z1-UK',  brand_id: 'zellies', currency: 'GBP', units: 4,  sales: 40,  ad_spend: 1, ad_spend_sp: 1, refunds: 0, refund_amount: 0, amazon_fees: 12, fee_charges: 12, reimbursements: 0, net_profit: 15, promo_value: 0, product_costs: 10, sessions: null,
       fee_detail: { amazonfees: -12, 'cost of goods': -10 } },
   ],
+  // Brand promo credits — seeded only for promo-credits-api.test.js (its own
+  // stub instance) so every other suite's profit fixtures stay untouched.
+  promo_credit_daily: process.env.STUB_PROMO === '1' ? [
+    { event_id: 'e1', date: D3, asin: 'Z1', mp_id: CA, brand_id: 'zellies', currency: 'CAD', amount: 7, estimated: true },
+    { event_id: 'e1', date: D3, asin: 'Z1', mp_id: US, brand_id: 'zellies', currency: 'USD', amount: 3, estimated: false },
+    { event_id: 'e1', date: d(30), asin: 'Z1', mp_id: CA, brand_id: 'zellies', currency: 'CAD', amount: 1000, estimated: false },  // outside the range
+  ] : [],
+  promo_credit_events: process.env.STUB_PROMO === '1' ? [{
+    id: 'e1', brand_id: 'zellies', mp_id: CA, currency: 'CAD', name: 'Black Friday / Cyber Monday', start_date: D3, end_date: D3,
+    baseline_days: 14, baseline_from: null, baseline_to: null, discount_pct: 100, fees_covered: true, event_fees: 2, cap: null,
+    base_overrides: {}, excluded_asins: [], status: 'draft', actual_amount: null, invoice_ref: null, notes: null, draft_total: 7,
+    computed_at: new Date().toISOString(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    lines: [
+      { asin: 'Z1', title: 'Zellies Mints', units: 3, sales: 30, basePrice: 11.67, baselinePrice: 11.67, baselineUnits: 9, baseSource: 'baseline', eventPrice: 10, discount: 5, promo: 0, excluded: false, credit: 7 },
+      { asin: 'Z2', title: 'Zellies Gum', units: 2, sales: 18, basePrice: null, baselinePrice: null, baselineUnits: 1, baseSource: 'missing', eventPrice: 9, discount: 0, promo: 0, excluded: false, credit: 0 },
+    ],
+  }] : [],
   daily_brand_ads: [
     { date: D2, brand_id: 'acure', ad_product: 'SB', spend_cad: 6, spend_usd: 0, sales_cad: 24, sales_usd: 0, clicks: 10, impressions: 500, orders: 2 },
     { date: D3, brand_id: 'acure', ad_product: 'SD', spend_cad: 2, spend_usd: 0, sales_cad: 8,  sales_usd: 0, clicks: 4,  impressions: 300, orders: 1 },
