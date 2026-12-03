@@ -8644,17 +8644,35 @@ function scheduleDailySync() {
       .catch(err => console.warn('[ListingContent] cron error:', err.message));
   });
 
-  // Master-sheet tabs: weekly Monday 1pm UTC (after the 9:10 AdsDaily 30d
-  // re-pull and the 12:00 full sync have landed) — rebuilds the "Ads (auto)"
-  // and "Inventory (auto)" tabs in each brand's Master Google Sheet. Writes to
-  // OUR sheets only, never Amazon. Skips cleanly if Google creds are absent.
-  cron.schedule('0 13 * * 1', () => {
+  // Master-sheet tabs: DAILY at 13:07 UTC with a 15:37 UTC backup — rebuilds
+  // the "Ads (auto)" and "Inventory (auto)" tabs in each brand's Master Google
+  // Sheet. Writes to OUR sheets only, never Amazon.
+  // Was a single weekly Monday 13:00 tick with no backup; node-cron 4 skips a
+  // tick outright when the event loop is busy at that second, and Monday 13:00
+  // is the busiest slot (orders poll :00, 12:45 Sellerboard, DataDive/listing
+  // pulls) — the tabs silently froze from 2026-11-09 to 2026-12-03 with no
+  // Slack alert, because a skipped tick never reaches the failure path. Now:
+  // off-the-hour minute, a backup that only runs if today's run didn't
+  // succeed, and a Slack alert if the whole run throws.
+  let masterSheetsOkDate = null;
+  const runMasterSheets = (tag) => {
     if (process.env.SYNC_ENABLED !== 'true') return;
-    console.log('[MasterSheets] Monday 13:00 UTC cron fired');
+    const today = new Date().toISOString().slice(0, 10);
+    if (masterSheetsOkDate === today) { console.log(`[MasterSheets] ${tag}: already ran OK today — skipping`); return; }
+    console.log(`[MasterSheets] ${tag} cron fired`);
     const { syncMasterSheets } = require('./sync/masterSheets');
     syncMasterSheets(supabase)
-      .catch(err => console.warn('[MasterSheets] cron error:', err.message));
-  });
+      .then(r => { if (r && !r.skipped && !(r.failed || []).length) masterSheetsOkDate = today; })
+      .catch(async err => {
+        console.warn('[MasterSheets] cron error:', err.message);
+        try {
+          const { postDataIntegrityAlert } = require('./slack/alert');
+          await postDataIntegrityAlert(':warning: *Master-sheet run crashed* — Ads (auto) / Inventory (auto) tabs were NOT refreshed.', `${tag}: ${err.message}`);
+        } catch (e) { console.warn('[MasterSheets] Slack alert failed:', e.message); }
+      });
+  };
+  cron.schedule('7 13 * * *', () => runMasterSheets('13:07 UTC'));
+  cron.schedule('37 15 * * *', () => runMasterSheets('15:37 UTC backup'));
 
   // Ads-accuracy loop: Monday 13:20 UTC, right after the master-sheet write.
   // Pulls fresh SUMMARY reports from the Ads API (read-only) and diffs them
@@ -8670,7 +8688,7 @@ function scheduleDailySync() {
       .catch(err => console.warn('[AdsAccuracy] cron error:', err.message));
   });
 
-  console.log('[AutoSync] Crons scheduled: sync 6am/9am/12pm UTC, Slack digest 7am UTC, Orders poll */15min, Orders hourly-rebuild :05, Yesterday-finalize 8:30 UTC, Backfill 8am UTC, Audit 9am UTC, AdsDaily 9:10 UTC + */2h :20, Refunds 9:15 UTC, Images backfill 10 UTC + :30 hourly refresh, AdsTerms Mon 11 UTC, AdsStructure 11:15 UTC, DataDive Mon 11:45 UTC, ListingContent Mon 12:15 UTC, MasterSheets Mon 13 UTC, AdsAccuracy Mon 13:20 UTC');
+  console.log('[AutoSync] Crons scheduled: sync 6am/9am/12pm UTC, Slack digest 7am UTC, Orders poll */15min, Orders hourly-rebuild :05, Yesterday-finalize 8:30 UTC, Backfill 8am UTC, Audit 9am UTC, AdsDaily 9:10 UTC + */2h :20, Refunds 9:15 UTC, Images backfill 10 UTC + :30 hourly refresh, AdsTerms Mon 11 UTC, AdsStructure 11:15 UTC, DataDive Mon 11:45 UTC, ListingContent Mon 12:15 UTC, MasterSheets daily 13:07 + 15:37 backup UTC, AdsAccuracy Mon 13:20 UTC');
 
   // Load image cache at startup so first requests see images.
   refreshImagesCache().catch(err => console.warn('[Images] Startup load:', err.message));

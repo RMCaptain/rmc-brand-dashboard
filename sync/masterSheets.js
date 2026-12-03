@@ -1,7 +1,7 @@
 'use strict';
 /**
  * Master-sheet tab writer — projects dashboard data into each brand's Master
- * Google Sheet every Monday: "Ads (auto)" (ad performance from daily_metrics)
+ * Google Sheet daily (13:07 UTC, 15:37 UTC backup): "Ads (auto)" (ad performance from daily_metrics)
  * and "Inventory (auto)" (per-ASIN FBA stock + days of cover + weekly on-hand
  * history; current stock from the preset_metrics blob, history from
  * daily_metrics.inventory_on_hand which the post-sync traffic writer has been
@@ -249,7 +249,7 @@ function buildTabValues(byDate, dataThrough, todayStr, sbSd = {}) {
   const header  = () => headerRows.push(push(HEADER));
   const blank   = () => push([]);
 
-  boldRows.push(push(['AMAZON ADS (CA + US) — AUTO-GENERATED. Do not edit: this tab is rebuilt every Monday by the RMC dashboard. Manual notes belong on your own tabs.']));
+  boldRows.push(push(['AMAZON ADS (CA + US) — AUTO-GENERATED. Do not edit: this tab is rebuilt daily by the RMC dashboard. Manual notes belong on your own tabs.']));
   push([`Updated ${todayStr} · data through ${dataThrough} · history starts ${ADS_HISTORY_START} · sales & orders use 7-DAY attribution (what the Ads console shows for Sponsored Products) — before 2026-05-08 only 14-day exists and is shown for those dates · SP sections; SB/Display tracked from Jun 2026 at the bottom`]);
   blank();
 
@@ -475,7 +475,7 @@ function buildInventoryValues({ skus30, spend7ByAsin, history, invExtras, dataTh
   const boldRows = [], headerRows = [], highlights = [];
   const push = row => { values.push(row); return values.length - 1; };
 
-  boldRows.push(push(['FBA INVENTORY (CA + US) — AUTO-GENERATED. Do not edit: this tab is rebuilt every Monday by the RMC dashboard. Manual notes belong on your own tabs.']));
+  boldRows.push(push(['FBA INVENTORY (CA + US) — AUTO-GENERATED. Do not edit: this tab is rebuilt daily by the RMC dashboard. Manual notes belong on your own tabs.']));
   push([`Updated ${todayStr} · inventory as of last sync (${lastSync ? String(lastSync).slice(0, 16).replace('T', ' ') : 'unknown'} UTC) · Reserved = FC transfer + FC processing + pending customer orders · velocity = units sold last 30d ÷ 30 · cover = on hand ÷ velocity · flags: OOS, LOW <14d cover, WATCH <30d · "+ AD SPEND" = ad spend in the last 7 days on that ASIN`]);
   push([]);
   headerRows.push(push(INV_HEADER));
