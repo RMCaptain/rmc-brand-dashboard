@@ -20,25 +20,43 @@ const {
 } = require('./amazon');
 const { pstMidnightAsUTC, pstEndOfDayAsUTC } = require('./dateUtils');
 const { trafficRows, replaceDay } = require('./metricsMp');
+const MP = require('./marketplaces');
+
+// EU marketplaces this account reads traffic for (UK = separate seller
+// account on the EU endpoint). Only when the EU credential set exists.
+function euTrafficMps() {
+  const has = !!(process.env.SP_API_REFRESH_TOKEN_EU && process.env.SP_API_CLIENT_ID_EU && process.env.SP_API_CLIENT_SECRET_EU);
+  if (!has) return [];
+  return (process.env.SP_API_MARKETPLACE_IDS_EU || 'A1F83G8C2ARO7P').split(',').map(x => x.trim()).filter(Boolean);
+}
 
 // mpId → asin → { sessions, pageViews, buyBox, ... } for one PST day.
+// Region-aware: each marketplace is read with its own region's host and
+// credential set (UK → EU). A marketplace whose report fails is logged and
+// left out, so one region never blocks the other.
 async function fetchDayTraffic(date, { marketplaceIds } = {}) {
-  const token = await getAccessToken();
-  const mps = marketplaceIds || getMarketplaceIds();
+  const mps = marketplaceIds || [...getMarketplaceIds(), ...euTrafficMps()];
+  const tokens = {};
   const reportIds = {};
   for (const mpId of mps) {
-    reportIds[mpId] = await createReport(
-      'GET_SALES_AND_TRAFFIC_REPORT', [mpId],
-      { dateGranularity: 'SUMMARY', asinGranularity: 'CHILD' },
-      { start: pstMidnightAsUTC(date), end: pstEndOfDayAsUTC(date) },
-      token
-    );
+    const region = MP.byId(mpId)?.region || 'na';
+    try {
+      tokens[region] = tokens[region] || await getAccessToken(region);
+      reportIds[mpId] = { region, id: await createReport(
+        'GET_SALES_AND_TRAFFIC_REPORT', [mpId],
+        { dateGranularity: 'SUMMARY', asinGranularity: 'CHILD' },
+        { start: pstMidnightAsUTC(date), end: pstEndOfDayAsUTC(date) },
+        tokens[region], { region }
+      ) };
+    } catch (e) { console.warn(`[TrafficRefresh] ${date} ${MP.codeOf(mpId) || mpId}: report request failed — ${e.message}`); }
     await sleep(2000);
   }
   const out = {};
-  for (const [mpId, id] of Object.entries(reportIds)) {
-    const docId = await waitForReport(id, token);
-    out[mpId] = parseSalesTrafficReport(await downloadReport(docId, token));
+  for (const [mpId, { region, id }] of Object.entries(reportIds)) {
+    try {
+      const docId = await waitForReport(id, tokens[region], 900000, { region });
+      out[mpId] = parseSalesTrafficReport(await downloadReport(docId, tokens[region], { region }));
+    } catch (e) { console.warn(`[TrafficRefresh] ${date} ${MP.codeOf(mpId) || mpId}: report failed — ${e.message}`); }
   }
   return out;
 }
@@ -75,7 +93,10 @@ async function refreshTrafficDay(supabase, date, { tag = 'TrafficRefresh', asinB
     return { date, skipped: 'no-buybox', asins: asinCount };
   }
 
-  const wide = blendWide(byMp);
+  // The wide daily_metrics traffic columns are the CA+US blend; UK and any
+  // other marketplace live only in daily_metrics_mp.
+  const naOnly = Object.fromEntries(Object.entries(byMp).filter(([mp]) => MP.isWideTableMp(mp)));
+  const wide = blendWide(naOnly);
   const rows = Object.entries(wide).map(([asin, t]) => ({
     asin, date, brand_id: asinBrand[asin] || 'unknown-brand',
     sessions: t.sessions, page_views: t.pageViews, buy_box_pct: t.buyBox,
@@ -92,4 +113,4 @@ async function refreshTrafficDay(supabase, date, { tag = 'TrafficRefresh', asinB
   return { date, wideRows: wideWritten, mpRows: mpWritten, mps: mpIds };
 }
 
-module.exports = { refreshTrafficDay, fetchDayTraffic, blendWide };
+module.exports = { refreshTrafficDay, fetchDayTraffic, blendWide, euTrafficMps };

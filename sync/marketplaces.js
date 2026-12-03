@@ -40,7 +40,7 @@ const MARKETPLACES = {
     code: 'UK', platform: 'amazon', currency: 'GBP', region: 'eu',
     label: 'Amazon.co.uk', flag: '🇬🇧', sellerboard: 'Amazon.co.uk',
     storefront: 'https://www.amazon.co.uk', sellerCentral: 'https://sellercentral.amazon.co.uk',
-    adsProfileEnv: 'ADS_PROFILE_UK', active: false,   // flip when EU creds land
+    adsProfileEnv: 'ADS_PROFILE_UK', active: true,    // EU SP-API creds live 2026-12-03 (ads still pending)
   },
   walmart_ca: {
     code: 'WMCA', platform: 'walmart', currency: 'CAD', region: null,

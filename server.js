@@ -195,7 +195,9 @@ app.post('/api/traffic/refresh', async (req, res) => {
     const { refreshTrafficDay } = require('./sync/trafficRefresh');
     const asinBrand = {};
     for (const b of (await loadBrands()).brands) for (const a of (b.asins || [])) asinBrand[a] = b.id;
-    const result = await refreshTrafficDay(supabase, date, { tag: 'TrafficRefresh-manual', asinBrand, requireBuyBox: req.query.force !== '1' });
+    // ?mp=UK (or CA,US,UK) limits the pull; default = every marketplace with creds.
+    const marketplaceIds = req.query.mp ? String(req.query.mp).split(',').map(c => require('./sync/marketplaces').idByCode(c.trim())).filter(Boolean) : undefined;
+    const result = await refreshTrafficDay(supabase, date, { tag: 'TrafficRefresh-manual', asinBrand, marketplaceIds, requireBuyBox: req.query.force !== '1' });
     clearRangeCache();
     res.json(result);
   } catch (e) {
