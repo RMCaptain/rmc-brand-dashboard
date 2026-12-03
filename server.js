@@ -345,6 +345,10 @@ async function saveSyncResults(syncBrands) {
     // dropped right here by the whitelist merge, which is why the S&S metric
     // never reacted to the marketplace picker (found 2026-10-23).
     if (sb.asinSnsByMp) fb.asinSnsByMp = sb.asinSnsByMp;
+    // Per-marketplace inventory (CA/US/UK) + EU listing status — same
+    // whitelist trap that hid asinSnsByMp for months; carry them explicitly.
+    if (sb.asinInventoryByMp) fb.asinInventoryByMp = sb.asinInventoryByMp;
+    if (sb.asinListingsByMp) fb.asinListingsByMp = sb.asinListingsByMp;
     if (sb.repeatPurchase) fb.repeatPurchase = sb.repeatPurchase;
     // SKU + marketplace maps are written by the listings phase of the sync —
     // they were silently dropped here for months (431/431 ASINs had no stored

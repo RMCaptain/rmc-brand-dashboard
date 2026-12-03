@@ -306,7 +306,42 @@
     return { rev, units, adSpend: spend, fees, feesKnown, cogs: cogsTot, cogsOk, netProfit, estimated: !!s.feesEstimated };
   }
 
+  // Inventory for the current marketplace scope (Mike, 2026-12-03: UK parity).
+  // brand.asinInventoryByMp holds one snapshot per marketplace (CA/US/UK);
+  // sku.inventory is the CA+US blend. Scoped → that marketplace's stock
+  // (CA/US fall back to the blend until the first per-marketplace snapshot;
+  // other marketplaces show null = no data). All → CA+US blend plus every
+  // non-CA/US marketplace's stock.
+  // The two marketplaces the CA+US blend (sku.inventory) is built from —
+  // fixed ids, so the All view can never double-count them even before the
+  // registry has loaded (same pair as sync/marketplaces WIDE_TABLE_IDS).
+  const BLEND_IDS = new Set(['A2EUQ1WTGCTBG2', 'ATVPDKIKX0DER']);
+  function inventoryOf(brand, s, code) {
+    const c = code || (scoped() ? state.filter : 'all');
+    const store = brand && brand.asinInventoryByMp;
+    const asin = s && s.asin;
+    const blank = () => ({ onHand: 0, inbound: 0, reserved: 0, researching: 0, unfulfillable: 0 });
+    if (c !== 'all') {
+      const id = byCode(c)?.id;
+      const mpStore = id && store && store[id];
+      if (mpStore) return mpStore[asin] || blank();
+      return (c === 'CA' || c === 'US') ? ((s && s.inventory) || null) : null;
+    }
+    let out = (s && s.inventory) ? { ...blank(), ...s.inventory } : null;
+    if (store) {
+      for (const [id, mpStore] of Object.entries(store)) {
+        if (BLEND_IDS.has(id)) continue;   // CA/US already in the blend — never count twice
+        const v = mpStore && mpStore[asin];
+        if (!v) continue;
+        out = out || blank();
+        for (const k of ['onHand', 'inbound', 'reserved', 'researching', 'unfulfillable']) out[k] = (out[k] || 0) + (v[k] || 0);
+      }
+    }
+    return out;
+  }
+
   window.MpScope = {
+    inventoryOf,
     state, init, setFilter, syncOptions, updateUI,
     filter: () => state.filter, scoped, byCode, displayCurrency, nativeCurrencyOf, curSym, locale,
     toCadRate, toDisplay, legacyNum, fmt, fmtIn,

@@ -12,7 +12,8 @@ const T = {
     { id: 'acure',   name: 'Acure',   marketplace: 'CA', color: '#111', asins: ['A1', 'A2'], asinTitles: { A1: 'Acure One' }, cogs: { A1: 2 } },
     { id: 'zellies', name: 'Zellies', marketplace: 'CA,US', color: '#222', asins: ['Z1'], cogsPerMarketplace: { Z1: { CA: 3, US: 2.5, UK: 2 } },
       asinSns: { Z1: 12 },
-      asinSnsByMp: { A2EUQ1WTGCTBG2: { subs: { Z1: 5 }, revenue: {}, isCA: true }, ATVPDKIKX0DER: { subs: { Z1: 7 }, revenue: {} } } },
+      asinSnsByMp: { A2EUQ1WTGCTBG2: { subs: { Z1: 5 }, revenue: {}, isCA: true }, ATVPDKIKX0DER: { subs: { Z1: 7 }, revenue: {} }, A1F83G8C2ARO7P: { subs: { Z1: 3 }, revenue: {}, wide: false } },
+      asinInventoryByMp: { A2EUQ1WTGCTBG2: { Z1: { onHand: 30, inbound: 0, reserved: 0, researching: 0, unfulfillable: 0 } }, ATVPDKIKX0DER: { Z1: { onHand: 10, inbound: 0, reserved: 0, researching: 0, unfulfillable: 0 } }, A1F83G8C2ARO7P: { Z1: { onHand: 7, inbound: 2, reserved: 0, researching: 0, unfulfillable: 0 } } } },
   ] } }],
   preset_metrics: [{ id: 'main', data: { presets: (() => {
     // Minimal cached presets for the PeriodCards row: one Sellerboard-covered

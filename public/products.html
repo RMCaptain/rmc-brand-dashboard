@@ -272,7 +272,7 @@
         const skuMap = Object.fromEntries((bm?.skus || []).map(s => [s.asin, s]));
         for (const asin of brand.asins) {
           const s = skuMap[asin];
-          const inv = s?.inventory ?? {};
+          const inv = MpScope.inventoryOf(brand, s || { asin }) ?? {};   // scoped (UK → UK stock)
           const onHand = inv.onHand ?? 0;
           const inbound = inv.inbound ?? 0;
           const inventory = onHand + inbound + (inv.reserved ?? 0) + (inv.researching ?? 0) + (inv.unfulfillable ?? 0);
@@ -280,7 +280,7 @@
           const leadTime = brand.leadTimes?.[asin] ?? null;
           const daysLeft = velocity > 0 ? Math.round((onHand + inbound) / velocity) : null;
           const cfg = brand.asinConfig?.[asin] || {};
-          const invRaw = s?.inventory ?? {};
+          const invRaw = inv;
           const cogsCa = brand.cogsSb?.[asin]?.CA?.unit ?? brand.cogsPerMarketplace?.[asin]?.CA ?? (brand.marketplace !== 'US' ? brand.cogs?.[asin] : null) ?? null;
           const cogsUs = brand.cogsSb?.[asin]?.US?.unit ?? brand.cogsPerMarketplace?.[asin]?.US ?? (brand.marketplace === 'US' ? brand.cogs?.[asin] : null) ?? null;
           // Source flags for the cost inputs: 'sb' = auto-fed from Sellerboard

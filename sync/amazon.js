@@ -17,7 +17,8 @@ const LISTINGS_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 // written by older code (e.g. one that survives a warm-instance redeploy) is
 // treated as stale and refetched instead of serving a missing field forever.
 // v2 (2026-11-10): inventory objects gained reservedBreakdown.
-const LISTINGS_CACHE_VERSION = 2;
+// v3 (2026-12-03): per-marketplace inventory (inventoryByMp).
+const LISTINGS_CACHE_VERSION = 3;
 const IMAGE_CACHE_PATH = path.join(__dirname, '../data/image-cache.json');
 
 // Marketplace facts (currency, code, region, hosts) come from the registry —
@@ -26,6 +27,14 @@ const MP = require('./marketplaces');
 
 const MARKETPLACE_CURRENCY = MP.currencyMap();
 const MARKETPLACE_CODE = MP.codeMap();
+
+// EU-region marketplaces this account reads (UK = separate seller account on
+// the EU endpoint). Empty unless the full EU credential set is present.
+function euMarketplaceIds() {
+  const has = !!(process.env.SP_API_REFRESH_TOKEN_EU && process.env.SP_API_CLIENT_ID_EU && process.env.SP_API_CLIENT_SECRET_EU);
+  if (!has) return [];
+  return (process.env.SP_API_MARKETPLACE_IDS_EU || 'A1F83G8C2ARO7P').split(',').map(x => x.trim()).filter(Boolean);
+}
 
 function getMarketplaceIds() {
   return (process.env.SP_API_MARKETPLACE_IDS || 'ATVPDKIKX0DER')
@@ -488,7 +497,7 @@ function parseInventoryItems(items, inventory) {
 
 // Fetch FBA inventory for a specific list of seller SKUs (up to 50 per call).
 // Much faster than full pagination — use when seller SKUs are known.
-async function getInventoryBySkus(marketplaceId, sellerSkus, token) {
+async function getInventoryBySkus(marketplaceId, sellerSkus, token, { region = 'na' } = {}) {
   const inventory = {};
   const batchSize = 50;
   const base = `/fba/inventory/v1/summaries?details=true&granularityType=Marketplace&granularityId=${marketplaceId}&marketplaceIds=${marketplaceId}`;
@@ -502,12 +511,12 @@ async function getInventoryBySkus(marketplaceId, sellerSkus, token) {
     // A skipped batch silently zeroes ~50 SKUs' inventory in the app — exactly
     // the false-stockout class of bug. Retry hard before giving up: sustained
     // 429s happen when anything else shares the FBA quota during a sync.
-    let res = await spRequest('GET', path, token);
+    let res = await spRequest('GET', path, token, null, 45000, { region });
     for (const backoffMs of [10000, 30000, 60000]) {
       if (res.status === 200) break;
       console.warn(`[Inventory] HTTP ${res.status} on SKU batch ${Math.floor(i/batchSize)+1} — retrying in ${backoffMs/1000}s`);
       await sleep(backoffMs);
-      res = await spRequest('GET', path, token);
+      res = await spRequest('GET', path, token, null, 45000, { region });
     }
     if (res.status !== 200) {
       console.warn(`[Inventory] SKU batch ${Math.floor(i/batchSize)+1} FAILED after retries (HTTP ${res.status}) — ${batch.length} SKUs will show stale/zero inventory this sync`);
@@ -519,7 +528,7 @@ async function getInventoryBySkus(marketplaceId, sellerSkus, token) {
     let nextToken = res.body.pagination?.nextToken || null;
     while (nextToken) {
       await sleep(600);
-      const pageRes = await spRequest('GET', `${base}&nextToken=${encodeURIComponent(nextToken)}`, token);
+      const pageRes = await spRequest('GET', `${base}&nextToken=${encodeURIComponent(nextToken)}`, token, null, 45000, { region });
       if (pageRes.status !== 200) break;
       parseInventoryItems(pageRes.body.payload?.inventorySummaries, inventory);
       nextToken = pageRes.body.pagination?.nextToken || null;
@@ -964,6 +973,7 @@ async function syncBrandMetrics(brands) {
 
   // ── Listings + Inventory (cached 24h; stale fallback if Amazon reports hang) ──
   let listingsData, inventory, imageUrls;
+  let inventoryByMp = null;   // mpId → asin → inventory, per marketplace (null = unknown this run)
 
   // Always load whatever cache exists so we have a fallback if fresh fetch times out
   let staleCache = null;
@@ -981,6 +991,7 @@ async function syncBrandMetrics(brands) {
     console.log(`[Sync] Using cached listings data (${Math.round(cacheAgeMs / 3600000)}h old)`);
     listingsData = staleCache.listingsData;
     inventory    = staleCache.inventory;
+    inventoryByMp = staleCache.inventoryByMp || null;
     imageUrls    = { ...(staleCache.imageUrls || {}), ...persistedImages };
   }
 
@@ -1029,6 +1040,8 @@ async function syncBrandMetrics(brands) {
             marketplaceIds.map(mpId => getInventoryBySkus(mpId, skusByMarketplace[mpId], token))
           );
           inventory = {};
+          inventoryByMp = {};
+          marketplaceIds.forEach((mpId, i) => { inventoryByMp[mpId] = inventoryResults[i] || {}; });
           for (const inv of inventoryResults) {
             for (const [asin, data] of Object.entries(inv)) {
               if (!inventory[asin]) inventory[asin] = { onHand: 0, inbound: 0, reserved: 0, researching: 0, unfulfillable: 0 };
@@ -1073,7 +1086,7 @@ async function syncBrandMetrics(brands) {
           Object.assign(imageUrls, persistedImages);
           console.log(`[Sync] Total images after Catalog API overlay + persistent cache: ${Object.keys(imageUrls).length}`);
 
-          fs.writeFileSync(LISTINGS_CACHE_PATH, JSON.stringify({ version: LISTINGS_CACHE_VERSION, fetched: new Date().toISOString(), listingsData, inventory, imageUrls }));
+          fs.writeFileSync(LISTINGS_CACHE_PATH, JSON.stringify({ version: LISTINGS_CACHE_VERSION, fetched: new Date().toISOString(), listingsData, inventory, inventoryByMp, imageUrls }));
         })(),
         hardTimeout,
       ]);
@@ -1083,6 +1096,7 @@ async function syncBrandMetrics(brands) {
         console.log('[Sync] Falling back to stale listings cache — revenue data unaffected');
         listingsData = staleCache.listingsData;
         inventory    = staleCache.inventory;
+    inventoryByMp = staleCache.inventoryByMp || null;
         imageUrls    = { ...(staleCache.imageUrls || {}), ...persistedImages };
       } else {
         console.warn('[Sync] No listings cache available — continuing with empty listings');
@@ -1360,10 +1374,23 @@ async function syncBrandMetrics(brands) {
   // ── Subscribe & Save subscriber counts ──────────────────────────────────────
   // null = fetch failed everywhere → keep each brand's previous asinSns rather
   // than wiping the metric to zero for a transient API failure.
-  const snsData = await fetchSnsSubscriptions(marketplaceIds, token).catch(e => {
+  let snsData = await fetchSnsSubscriptions(marketplaceIds, token).catch(e => {
     console.log('[Sync] S&S fetch skipped:', e.message);
     return null;
   });
+  // UK (EU account): same Replenishment API on the EU endpoint. Counts merge
+  // into the per-marketplace store; revenue stays per-marketplace (non-wide).
+  if (euMarketplaceIds().length) {
+    try {
+      const euToken = await getAccessToken('eu');
+      const eu = await fetchSnsSubscriptions(euMarketplaceIds(), euToken, { region: 'eu' });
+      if (eu?.byMp && Object.keys(eu.byMp).length) {
+        snsData = snsData || { subs: {}, revenue: {}, byMp: {} };
+        Object.assign(snsData.byMp, eu.byMp);
+        for (const [asin, n2] of Object.entries(eu.subs || {})) snsData.subs[asin] = (snsData.subs[asin] || 0) + n2;
+      }
+    } catch (e) { console.warn('[Sync] EU S&S fetch failed (non-fatal):', e.message); }
+  }
   if (snsData?.byMp && Object.keys(snsData.byMp).length) {
     // Daily S&S history: the API only reports current counts, so this
     // snapshot is the ONLY source of S&S trend data. Non-fatal by design.
@@ -1501,6 +1528,49 @@ async function syncBrandMetrics(brands) {
         console.log(`[Sync] EU S&T yesterday: ${Object.keys(parsed).length} ASINs for ${MARKETPLACE_CODE[mpId] || mpId}`);
       } catch (e) {
         console.warn(`[Sync] EU S&T traffic for ${mpId} failed (non-fatal):`, e.message);
+      }
+    }
+  }
+
+  // ── EU (UK) listings + FBA inventory ─────────────────────────────────────
+  // Separate seller account on the EU endpoint: its own listings report gives
+  // the UK SKUs; inventory is queried for exactly those. Lands ONLY in the
+  // per-marketplace store — the blended sku.inventory stays CA+US.
+  if (euMarketplaceIds().length) {
+    for (const mpId of euMarketplaceIds()) {
+      try {
+        const euToken = await getAccessToken('eu');
+        const rid = await createReport('GET_MERCHANT_LISTINGS_ALL_DATA', [mpId], null, null, euToken, { region: 'eu' });
+        const did = await waitForReport(rid, euToken, 900000, { region: 'eu' });
+        const parsed = parseListingsReport(await downloadReport(did, euToken, { region: 'eu' }));
+        const inv = parsed.skus.length ? await getInventoryBySkus(mpId, parsed.skus, euToken, { region: 'eu' }) : {};
+        inventoryByMp = inventoryByMp || {};
+        inventoryByMp[mpId] = inv;
+        const code = MARKETPLACE_CODE[mpId] || mpId;
+        for (const brand of brands) {
+          brand.asinListingsByMp = brand.asinListingsByMp || {};
+          const store = {};
+          for (const asin of (brand.asins || [])) {
+            const l = parsed.byAsin[asin];
+            if (l) store[asin] = { sku: l.sellerSku || '', status: l.status || 'unknown', price: l.price ?? null };
+          }
+          brand.asinListingsByMp[mpId] = store;
+        }
+        console.log(`[Sync] EU listings/inventory ${code}: ${Object.keys(parsed.byAsin).length} listings, ${parsed.skus.length} SKUs, ${Object.keys(inv).length} ASINs with FBA stock data`);
+      } catch (e) {
+        console.warn(`[Sync] EU listings/inventory for ${mpId} failed (non-fatal):`, e.message);
+      }
+    }
+  }
+  // Per-brand per-marketplace inventory snapshot (CA, US, UK). Merged per
+  // marketplace: a marketplace whose pull failed keeps its previous snapshot.
+  if (inventoryByMp) {
+    for (const brand of brands) {
+      brand.asinInventoryByMp = brand.asinInventoryByMp || {};
+      for (const [mpId, inv] of Object.entries(inventoryByMp)) {
+        const store = {};
+        for (const asin of (brand.asins || [])) if (inv[asin]) store[asin] = inv[asin];
+        brand.asinInventoryByMp[mpId] = { ...store, _fetchedAt: new Date().toISOString() };
       }
     }
   }
@@ -2008,7 +2078,7 @@ async function fetchStrandedInventory() {
 // repeat-purchase estimate for non-Brand-Registry brands), or NULL if every
 // marketplace failed — callers must treat null as "keep previous data", never
 // as "zero subscriptions".
-async function fetchSnsSubscriptions(marketplaceIds, token) {
+async function fetchSnsSubscriptions(marketplaceIds, token, { region = 'na' } = {}) {
   // Per-marketplace results, so ONE throttled marketplace no longer discards
   // the other's real data. byMp only contains marketplaces that SUCCEEDED —
   // callers keep their previous stored values for anything absent.
@@ -2045,7 +2115,7 @@ async function fetchSnsSubscriptions(marketplaceIds, token) {
         // Back off and retry before declaring the marketplace failed.
         let res;
         for (let attempt = 1; ; attempt++) {
-          res = await spRequest('POST', '/replenishment/2022-11-07/offers/metrics/search', token, body);
+          res = await spRequest('POST', '/replenishment/2022-11-07/offers/metrics/search', token, body, 45000, { region });
           if (res.status !== 429 || attempt >= 4) break;
           const waitMs = attempt * 8000;   // 8s, 16s, 24s — quota restores slowly
           console.log(`[S&S] ${mpId} throttled (429) — retry ${attempt}/3 in ${waitMs / 1000}s`);
@@ -2187,4 +2257,4 @@ async function fetchListingPrices(keys, mpId, token, { byType = 'Sku' } = {}) {
   return out;
 }
 
-module.exports = { syncBrandMetrics, getFinancialSummary, importBrandsFromAmazon, fetchUpcsForAsins, fetchFinancialEvents, enrichListingHealth, scrapeSellerNames, fetchStrandedInventory, getAccessToken, spRequest, getMarketplaceIds, MARKETPLACE_CODE, sleep, createReport, waitForReport, downloadReport, parseSalesTrafficReport, fetchListingPrices, getPresetRanges, getAllPresetRanges, fetchSnsSubscriptions, getInventoryBySkus };
+module.exports = { euMarketplaceIds, syncBrandMetrics, getFinancialSummary, importBrandsFromAmazon, fetchUpcsForAsins, fetchFinancialEvents, enrichListingHealth, scrapeSellerNames, fetchStrandedInventory, getAccessToken, spRequest, getMarketplaceIds, MARKETPLACE_CODE, sleep, createReport, waitForReport, downloadReport, parseSalesTrafficReport, fetchListingPrices, getPresetRanges, getAllPresetRanges, fetchSnsSubscriptions, getInventoryBySkus };

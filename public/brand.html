@@ -342,8 +342,8 @@
         else if (asinSortCol === 'cvr') { av = sa?.cvr ?? -1; bv = sb?.cvr ?? -1; }
         else if (asinSortCol === 'refunds') { av = skuRefunds(sa).units ?? (skuRefunds(sa).amt > 0 ? 0.5 : -1); bv = skuRefunds(sb).units ?? (skuRefunds(sb).amt > 0 ? 0.5 : -1); }
         else if (asinSortCol === 'inventory') {
-          av = sa ? ((sa.inventory?.onHand ?? 0) + (sa.inventory?.inbound ?? 0)) : 0;
-          bv = sb ? ((sb.inventory?.onHand ?? 0) + (sb.inventory?.inbound ?? 0)) : 0;
+          av = sa ? ((MpScope.inventoryOf(brand, sa)?.onHand ?? 0) + (MpScope.inventoryOf(brand, sa)?.inbound ?? 0)) : 0;
+          bv = sb ? ((MpScope.inventoryOf(brand, sb)?.onHand ?? 0) + (MpScope.inventoryOf(brand, sb)?.inbound ?? 0)) : 0;
         }
         else if (asinSortCol === 'velocity') {
           av = calcVelocity(a, brand.id) ?? -1;
@@ -351,8 +351,8 @@
         }
         else if (asinSortCol === 'daysLeft') {
           const va = calcVelocity(a, brand.id), vb = calcVelocity(b, brand.id);
-          const ia = sa ? ((sa.inventory?.onHand ?? 0) + (sa.inventory?.inbound ?? 0)) : 0;
-          const ib = sb ? ((sb.inventory?.onHand ?? 0) + (sb.inventory?.inbound ?? 0)) : 0;
+          const ia = sa ? ((MpScope.inventoryOf(brand, sa)?.onHand ?? 0) + (MpScope.inventoryOf(brand, sa)?.inbound ?? 0)) : 0;
+          const ib = sb ? ((MpScope.inventoryOf(brand, sb)?.onHand ?? 0) + (MpScope.inventoryOf(brand, sb)?.inbound ?? 0)) : 0;
           av = va > 0 ? Math.round(ia / va) : -1;
           bv = vb > 0 ? Math.round(ib / vb) : -1;
         }
@@ -845,7 +845,8 @@
 
       const velocity = calcVelocity(s.asin, brand.id);
       const leadTime = brand.leadTimes?.[s.asin] ?? null;
-      const available = (s.inventory?.onHand ?? 0) + (s.inventory?.inbound ?? 0);
+      const sInv = MpScope.inventoryOf(brand, s);   // scoped: UK scope → UK stock
+      const available = (sInv?.onHand ?? 0) + (sInv?.inbound ?? 0);
       const daysLeft = velocity > 0 ? Math.round(available / velocity) : null;
       const velDisplay = velocity != null ? velocity.toFixed(1) : '—';
       const daysDisplay = daysLeft != null ? daysLeft : '—';
@@ -871,8 +872,8 @@
       const homeMp   = s.marketplace || brand.asinMarketplaces?.[s.asin] || (brand.marketplace || 'CA').split(',')[0].trim();
       const asinMp   = MpScope.scoped() ? MpScope.filter() : homeMp;
       const skuEsc   = asinSku.replace(/"/g, '&quot;');
-      const invJson  = JSON.stringify(s.inventory ?? {}).replace(/"/g, '&quot;');
-      const invTotal = ((s.inventory?.onHand ?? 0) + (s.inventory?.inbound ?? 0) + (s.inventory?.reserved ?? 0) + (s.inventory?.researching ?? 0) + (s.inventory?.unfulfillable ?? 0)).toLocaleString();
+      const invJson  = JSON.stringify(sInv ?? {}).replace(/"/g, '&quot;');
+      const invTotal = sInv == null ? '—' : ((sInv.onHand ?? 0) + (sInv.inbound ?? 0) + (sInv.reserved ?? 0) + (sInv.researching ?? 0) + (sInv.unfulfillable ?? 0)).toLocaleString();
 
       const codes = hasMp(s) ? MpScope.activeCodes(s.byMp) : [homeMp];
       const mpBadgeHtml = (codes.length ? codes : [homeMp]).map(c => MpScope.mpBadge(c, 'margin-left:4px')).join('');
