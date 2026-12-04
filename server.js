@@ -299,26 +299,33 @@ async function saveBrands(payload) {
   return true;
 }
 
+// Presets live one row per period (sync/presetStore.js, incident
+// 2026-12-04: the single ~6 MB row stopped saving — statement timeout — and
+// the unchecked write left $0 placeholder presets published app-wide).
+const presetStore = require('./sync/presetStore');
 async function loadPresetMetrics() {
   const c = blobCache.presets;
   if (c && Date.now() - c.at < BLOB_TTL_MS) return structuredClone(c.data);
-  const { data, error } = await supabase
-    .from('preset_metrics')
-    .select('data')
-    .eq('id', 'main')
-    .single();
-  if (error || !data?.data) return { lastSync: null, presets: {} };
-  blobCache.presets = { data: structuredClone(data.data), at: Date.now() };
-  return data.data;
+  try {
+    const data = await presetStore.loadPresets(supabase);
+    blobCache.presets = { data: structuredClone(data), at: Date.now() };
+    return data;
+  } catch (e) {
+    console.error('[Presets] load failed:', e.message);
+    if (c) return structuredClone(c.data);   // stale beats empty
+    return { lastSync: null, presets: {} };
+  }
 }
 
+// Throws when a write fails (after retries) — callers must not assume success.
+// Unrebuilt placeholder presets never replace valid stored ones (save gate).
 async function savePresetMetrics(payload) {
-  await supabase
-    .from('preset_metrics')
-    .update({ data: payload, updated_at: new Date().toISOString() })
-    .eq('id', 'main');
-  blobCache.presets = null;   // written — next read refetches
-  clearRangeCache();          // new day data → cached ranges are stale
+  try {
+    return await presetStore.savePresets(supabase, payload);
+  } finally {
+    blobCache.presets = null;   // written (or partly) — next read refetches
+    clearRangeCache();          // new day data → cached ranges are stale
+  }
 }
 
 // Reload the latest brands from Supabase and merge only what the sync produced.
@@ -530,10 +537,49 @@ function presetMarketplaces(preset) {
   return [...ids].map(id => ({ id, code: MPreg.codeOf(id) || id, currency: MPreg.currencyOf(id), label: MPreg.byId(id)?.label || id }));
 }
 
+// Serving guard (2026-12-04): a preset that is missing, a placeholder, or
+// covers the wrong dates is built live from the range builder (cached) for
+// this response and a rebuild is scheduled — the app never shows $0 for a
+// period that has data. If even the live build fails, the preset is served
+// as { unavailable: true } so pages say so instead of rendering zeros.
+async function servablePresets(pm, keys = null) {
+  const { getAllPresetRanges } = require('./sync/amazon');
+  const ranges = getAllPresetRanges();
+  const out = { ...pm, presets: { ...(pm.presets || {}) } };
+  let healed = 0;
+  for (const [key, r] of Object.entries(ranges)) {
+    if (keys && !keys.includes(key)) continue;
+    const p = out.presets[key];
+    if (presetStore.presetIsValid(p) && p.startDate === r.startDate && p.endDate === r.endDate) continue;
+    healed++;
+    try {
+      const live = await buildBrandMetricsForRange(r.startDate, r.endDate, key);
+      if (live.degraded?.includes('sellerboard')) throw new Error('Sellerboard rows unavailable');
+      // Keep the stored preset's listing alerts / titles where it had them.
+      const brands = live.brands || {};
+      for (const [id, bm] of Object.entries(brands)) {
+        const old = p?.brands?.[id];
+        if (old?.summary?.alerts && bm.summary) bm.summary.alerts = old.summary.alerts;
+      }
+      out.presets[key] = { ...(p || {}), ...live, label: r.label, startDate: r.startDate, endDate: r.endDate, brands, servedLive: true };
+    } catch (e) {
+      console.error(`[Presets] ${key}: stored copy unusable and live build failed — serving unavailable:`, e.message);
+      out.presets[key] = { label: r.label, startDate: r.startDate, endDate: r.endDate, brands: {}, unavailable: true };
+    }
+  }
+  if (healed) { console.warn(`[Presets] served ${healed} preset(s) live — scheduling a rebuild`); schedulePresetHeal(); }
+  return out;
+}
+let presetHealTimer = null;
+function schedulePresetHeal() {
+  if (presetHealTimer) return;
+  presetHealTimer = setTimeout(() => { presetHealTimer = null; presetWatchdog('serve-guard').catch(e => console.warn('[PresetWatchdog]', e.message)); }, 15000);
+}
+
 app.get('/api/brands', async (req, res) => {
   const { brands } = await loadBrands();
-  const pm = await loadPresetMetrics();
   const presetKey = req.query.preset || 'last7d';
+  const pm = await servablePresets(await loadPresetMetrics(), [presetKey]);
   const presetData = pm.presets?.[presetKey]?.brands || {};
   const result = brands.map(b => ({ ...b, metrics: presetData[b.id] || null }));
   const presetMeta = Object.fromEntries(
@@ -544,8 +590,8 @@ app.get('/api/brands', async (req, res) => {
 
 app.get('/api/brands/:id', async (req, res) => {
   const { brands } = await loadBrands();
-  const pm = await loadPresetMetrics();
   const presetKey = req.query.preset || 'last7d';
+  const pm = await servablePresets(await loadPresetMetrics(), [presetKey]);
   const presetData = pm.presets?.[presetKey]?.brands || {};
   const brand = brands.find(b => b.id === req.params.id);
   if (!brand) return res.status(404).json({ error: 'Brand not found' });
@@ -2508,6 +2554,7 @@ app.get('/api/sync/status', (req, res) => {
   res.json({
     ...syncState,
     presetRebuild: presetRebuildState,
+    presetHealth: presetHealthState,
     ordersToday: { date: ot.date, updatedAt: ot.updatedAt, asinCount: ot.asinCount },
     // Which SP-API credential sets exist (booleans only, never values). EU
     // gates UK traffic (buy box / sessions) — see the EU S&T block in
@@ -2570,7 +2617,7 @@ app.get('/api/download/settlement', (req, res) => {
 });
 
 app.get('/api/preset-metrics', async (req, res) => {
-  const pm = await loadPresetMetrics();
+  const pm = await servablePresets(await loadPresetMetrics());
   // Attach the derived marketplace list per preset (see presetMarketplaces):
   // pages hand these preset objects to the picker as datasets, and without
   // the list a Sellerboard-only marketplace (UK) never surfaced as an option.
@@ -4113,13 +4160,25 @@ function clearRangeCache() { rangeCache.clear(); }
 // shreds rows across .range() pages.
 const SCAN_PAGE = 1000;
 const SCAN_WAVE = 10;
+// A page that hits a statement timeout / transient error is retried (the
+// 2026-12-04 12:47 UTC preset rebuild died on one "canceling statement due
+// to statement timeout" while the sync was still writing).
+const SCAN_RETRYABLE = /statement timeout|timeout|schema cache|fetch failed|ECONNRESET|socket|503|502|504|Bad Gateway|Service Unavailable/i;
+async function scanPage(makeQuery, lo, hi, label) {
+  for (let attempt = 1; ; attempt++) {
+    const res = await makeQuery(lo, hi);
+    if (!res.error || attempt >= 3 || !SCAN_RETRYABLE.test(res.error.message || '')) return res;
+    console.warn(`[Metrics] ${label} rows ${lo}-${hi}: ${res.error.message} — retry ${attempt}/2`);
+    await new Promise(r => setTimeout(r, attempt * 2500));
+  }
+}
 async function pagedScan(makeQuery, onPage, { maxRows = 300000, label = 'scan' } = {}) {
   for (let base = 0; ; base += SCAN_WAVE * SCAN_PAGE) {
     if (base >= maxRows) { console.warn(`[Metrics] ${label} pagination cap hit at ${maxRows} rows`); return; }
     const batch = await Promise.all(
       Array.from({ length: SCAN_WAVE }, (_, i) => {
         const off = base + i * SCAN_PAGE;
-        return makeQuery(off, off + SCAN_PAGE - 1);
+        return scanPage(makeQuery, off, off + SCAN_PAGE - 1, label);
       })
     );
     for (const { data, error } of batch) {
@@ -4817,7 +4876,98 @@ app.get('/api/metrics', async (req, res) => {
 // summary + sales/traffic SKU fields get overwritten; ad clicks/impressions/
 // orders (not yet in daily_metrics) and metadata (titles, image URLs) are
 // preserved from the existing cache.
-async function rebuildPresetSummariesFromDaily(tag = 'PresetRebuild') {
+// ── Preset watchdog (2026-12-04) ──────────────────────────────────────────
+// Every 15 min (+ after a failed sync rebuild, + when the serving guard had
+// to build live): every preset must be a real rebuild, cover today's dates,
+// be newer than the last sync, and Yesterday must match a fresh live build
+// (units + sales per currency, money max($25, 1%), units max(2, 1%)). Any
+// miss → rebuild → re-check; still bad → Slack alert (max one per 3h).
+let presetHealthState = { ok: null, checkedAt: null, issues: [], healed: [], lastAlertAt: null };
+function presetTotals(preset) {
+  const t = { units: 0, sales: {} };
+  for (const bm of Object.values(preset?.brands || {})) {
+    for (const m of Object.values(bm?.summary?.byMp || {})) {
+      t.units += m.units || 0;
+      t.sales[m.currency] = (t.sales[m.currency] || 0) + (m.sales || 0);
+    }
+  }
+  return t;
+}
+async function presetIssues({ integrity = true } = {}) {
+  const { getAllPresetRanges } = require('./sync/amazon');
+  const ranges = getAllPresetRanges();
+  blobCache.presets = null;
+  const pm = await loadPresetMetrics();
+  const issues = [];
+  for (const [key, r] of Object.entries(ranges)) {
+    const p = pm.presets?.[key];
+    if (!presetStore.presetIsValid(p)) issues.push(`${key}: missing or placeholder`);
+    else if (p.startDate !== r.startDate || p.endDate !== r.endDate) issues.push(`${key}: covers ${p.startDate}..${p.endDate}, expected ${r.startDate}..${r.endDate}`);
+    else if (pm.lastSync && (!p.rebuiltAt || p.rebuiltAt < pm.lastSync)) issues.push(`${key}: not rebuilt since the last sync`);
+  }
+  if (integrity && !issues.some(i => i.startsWith('yesterday'))) {
+    const r = ranges.yesterday;
+    const live = await buildBrandMetricsForRange(r.startDate, r.endDate, 'yesterday', { fresh: true });
+    if (!live.degraded?.length) {
+      const a = presetTotals(pm.presets.yesterday), b = presetTotals(live);
+      if (Math.abs(a.units - b.units) > Math.max(2, b.units * 0.01)) issues.push(`yesterday: ${a.units} units stored vs ${b.units} live`);
+      for (const cur of new Set([...Object.keys(a.sales), ...Object.keys(b.sales)])) {
+        const x = a.sales[cur] || 0, y = b.sales[cur] || 0;
+        if (Math.abs(x - y) > Math.max(25, Math.abs(y) * 0.01)) issues.push(`yesterday: ${cur} ${x.toFixed(2)} stored vs ${y.toFixed(2)} live`);
+      }
+    }
+  }
+  return issues;
+}
+async function presetWatchdog(reason = 'cron') {
+  if (syncState.status === 'syncing' || presetRebuildRunning) return presetHealthState;
+  const first = await presetIssues();
+  let remaining = first;
+  if (first.length) {
+    console.warn(`[PresetWatchdog:${reason}] ${first.length} issue(s): ${first.join('; ')} — rebuilding`);
+    try {
+      await rebuildPresetSummariesFromDaily(`Watchdog-${reason}`);
+      presetRebuildState = { ok: true, at: new Date().toISOString(), error: null };
+    } catch (e) {
+      presetRebuildState = { ok: false, at: new Date().toISOString(), error: e.message };
+    }
+    remaining = await presetIssues({ integrity: false });
+  }
+  const now = new Date().toISOString();
+  presetHealthState = { ...presetHealthState, ok: remaining.length === 0, checkedAt: now, issues: remaining, healed: first.filter(i => !remaining.includes(i)) };
+  if (remaining.length) {
+    console.error(`[PresetWatchdog:${reason}] UNRESOLVED: ${remaining.join('; ')}`);
+    const last = presetHealthState.lastAlertAt ? Date.parse(presetHealthState.lastAlertAt) : 0;
+    if (Date.now() - last > 3 * 3600 * 1000) {
+      presetHealthState.lastAlertAt = now;
+      const { postSlackAlert } = require('./slack/alert');
+      await postSlackAlert(':rotating_light: *Dashboard period numbers could not be rebuilt*\nThe app is serving the last good numbers (or building them live). Automatic retries continue every 15 minutes.', remaining.join('\n')).catch(() => {});
+    }
+  } else if (first.length) {
+    console.log(`[PresetWatchdog:${reason}] healed: ${first.join('; ')}`);
+  }
+  return presetHealthState;
+}
+
+// One rebuild at a time (sync, watchdog, promo-credit edits and the manual
+// endpoint can all ask): calls queue behind the running one.
+let rebuildChain = Promise.resolve();
+let presetRebuildRunning = false;
+function rebuildPresetSummariesFromDaily(tag = 'PresetRebuild', opts = {}) {
+  const run = rebuildChain.then(async () => {
+    presetRebuildRunning = true;
+    try { return await rebuildPresetsInner(tag, opts); }
+    finally { presetRebuildRunning = false; }
+  });
+  rebuildChain = run.catch(() => {});
+  return run;
+}
+
+// base: the sync's freshly built S&T presets (merge source for alerts,
+// titles, images, status, financials) — never published as-is.
+// Per preset: up to 3 build attempts; a preset that still fails keeps its
+// last good stored version (nothing written) and the rebuild reports it.
+async function rebuildPresetsInner(tag = 'PresetRebuild', { base = null } = {}) {
   // ALL presets, not getPresetRanges()' five. That cap limits S&T API reports
   // per sync; this reads daily_metrics, so it costs nothing extra. Reusing the
   // cap left last14d/last60d/last90d/ytd — all offered in the UI — permanently
@@ -4825,8 +4975,13 @@ async function rebuildPresetSummariesFromDaily(tag = 'PresetRebuild') {
   const { getAllPresetRanges } = require('./sync/amazon');
   const ranges = getAllPresetRanges();
 
-  const existingPm = await loadPresetMetrics();
+  blobCache.presets = null;
+  const stored = await loadPresetMetrics();
+  const existingPm = base
+    ? { ...stored, ...base, presets: { ...(stored.presets || {}), ...(base.presets || {}) } }
+    : stored;
   const updatedPresets = { ...(existingPm.presets || {}) };
+  const rebuilt = [], failed = [];
 
   for (const [presetKey, range] of Object.entries(ranges)) {
     const from = range.startDate, to = range.endDate;
@@ -4834,9 +4989,21 @@ async function rebuildPresetSummariesFromDaily(tag = 'PresetRebuild') {
 
     // fresh: the rebuild runs right after sync writes — a cached range here
     // would bake up-to-2-min-stale data into the presets everyone reads.
-    const built = await buildBrandMetricsForRange(from, to, presetKey, { fresh: true });
-    if (built.degraded?.includes('sellerboard')) {
-      console.warn(`[${tag}] ${presetKey}: Sellerboard rows unavailable — keeping the previous preset rather than baking Amazon-only money`);
+    let built = null, lastErr = null;
+    for (let attempt = 1; attempt <= 3 && !built; attempt++) {
+      try {
+        const b = await buildBrandMetricsForRange(from, to, presetKey, { fresh: true });
+        if (b.degraded?.includes('sellerboard')) throw new Error('Sellerboard rows unavailable (degraded build)');
+        built = b;
+      } catch (e) {
+        lastErr = e;
+        console.warn(`[${tag}] ${presetKey} build attempt ${attempt}/3 failed: ${e.message}`);
+        if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 10000));
+      }
+    }
+    if (!built) {
+      failed.push(`${presetKey}: ${lastErr?.message || 'unknown'}`);
+      console.error(`[${tag}] ${presetKey}: rebuild failed — the last good stored version stays published`);
       continue;
     }
     const existingPreset = existingPm.presets?.[presetKey] || { brands: {} };
@@ -4928,16 +5095,29 @@ async function rebuildPresetSummariesFromDaily(tag = 'PresetRebuild') {
       startDate: range.startDate,
       endDate:   range.endDate,
       brands:    mergedBrands,
+      rebuiltAt: new Date().toISOString(),   // marks a real rebuild (the save gate + serving guard key off it)
     };
+    rebuilt.push(presetKey);
   }
 
-  await savePresetMetrics({ ...existingPm, presets: updatedPresets });
-  console.log(`[${tag}] Done — ${Object.keys(ranges).length} presets rebuilt from daily_metrics`);
-  return { rebuilt: Object.keys(ranges) };
+  // Only rebuilt presets are written; a failed one keeps its stored version.
+  const toWrite = Object.fromEntries(rebuilt.map(k => [k, updatedPresets[k]]));
+  const meta = { ...existingPm };
+  delete meta.presets;
+  const saved = await savePresetMetrics({ ...meta, presets: toWrite });   // throws if a write fails
+  console.log(`[${tag}] Done — rebuilt ${rebuilt.length}/${Object.keys(ranges).length} presets from daily_metrics${failed.length ? ` (FAILED: ${failed.join('; ')})` : ''}`);
+  if (failed.length) throw new Error(`rebuild incomplete — ${failed.join('; ')}`);
+  return { rebuilt, written: saved.written, rejected: saved.rejected };
 }
 
 // Manual trigger: rebuild preset summaries from daily_metrics without running a full sync.
 // Useful for verifying the fix without burning SP-API quota.
+// Preset health: run the watchdog now and return its verdict.
+app.post('/api/presets/check', async (req, res) => {
+  try { res.json(await presetWatchdog('manual')); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 app.post('/api/sync/rebuild-presets', async (req, res) => {
   try {
     const result = await rebuildPresetSummariesFromDaily('ManualRebuild');
@@ -7900,9 +8080,12 @@ async function backgroundUpdateFinancials(tag = 'Finances') {
       console.log(`[${tag}] New sync started while fetching financials — skipping patch to avoid overwrite`);
       return;
     }
+    blobCache.presets = null;
     const pm = await loadPresetMetrics();
+    const touched = {};
     for (const [presetKey, financials] of Object.entries(financialsMap)) {
       if (pm.presets?.[presetKey]) {
+        touched[presetKey] = true;
         // Preserve adSpend set by Phase 3 ads sync — financial events adSpend is unreliable
         // (often 0 for this account). Keep whichever source has the higher value.
         const existing = pm.presets[presetKey].financials || {};
@@ -7917,7 +8100,7 @@ async function backgroundUpdateFinancials(tag = 'Finances') {
         pm.presets[presetKey].financials = financials;
       }
     }
-    await savePresetMetrics(pm);
+    await savePresetMetrics({ ...pm, presets: Object.fromEntries(Object.keys(touched).map(k => [k, pm.presets[k]])) });
     console.log(`[${tag}] Financial events patched into preset-metrics`);
   } catch (err) {
     console.warn(`[${tag}] Background financials failed:`, err.message);
@@ -7935,9 +8118,9 @@ async function runFullSync(tag = 'Sync') {
 
   // Stamp attempt time before anything else so restarts don't re-trigger immediately
   try {
-    const pm = await loadPresetMetrics();
-    await savePresetMetrics({ ...pm, lastSyncAttempt: new Date().toISOString() });
-  } catch (_) {}
+    await presetStore.saveMeta(supabase, { lastSyncAttempt: new Date().toISOString() });
+    blobCache.presets = null;
+  } catch (e) { console.warn(`[${tag}] lastSyncAttempt stamp failed:`, e.message); }
 
   try {
     const { syncBrandMetrics, fetchUpcsForAsins } = require('./sync/amazon');
@@ -8120,7 +8303,13 @@ async function runFullSync(tag = 'Sync') {
     }
 
     const mergedPresets = { ...(existing.presets || {}), ...presets };
-    await savePresetMetrics({ lastSync, presets: mergedPresets });
+    // The S&T presets above are placeholders (no per-marketplace money; they
+    // read $0). They are the rebuild's merge BASE (alerts, titles, images,
+    // listing status, financials) and are never published on their own —
+    // publishing them first is what showed $0 app-wide on 2026-12-04 when
+    // the rebuild then failed. Only lastSync is written here.
+    await presetStore.saveMeta(supabase, { lastSync });
+    blobCache.presets = null;
 
     // Overlay corrected per-brand summaries from daily_metrics. The S&T-sourced
     // build above silently fails for many brands (e.g. brand card $0 bug); this
@@ -8133,17 +8322,15 @@ async function runFullSync(tag = 'Sync') {
     // it failed and left all 15 brands at $0 across every preset. A silent
     // safety net is not a safety net.
     try {
-      await rebuildPresetSummariesFromDaily(`${tag}-PresetRebuild`);
+      await rebuildPresetSummariesFromDaily(`${tag}-PresetRebuild`, { base: { lastSync, presets: mergedPresets } });
       presetRebuildState = { ok: true, at: new Date().toISOString(), error: null };
     } catch (rebuildErr) {
       presetRebuildState = { ok: false, at: new Date().toISOString(), error: rebuildErr.message };
-      console.error(`[${tag}] PRESET REBUILD FAILED — brand cards will read $0 until this succeeds:`, rebuildErr.message);
-      // Surface it where someone will actually see it, rather than in a log.
-      const { postSlackAlert } = require('./slack/alert');
-      await postSlackAlert(
-        `:rotating_light: *Preset rebuild failed* during ${tag}.\nBrand cards will show *$0 for all brands* until the next successful sync.`,
-        rebuildErr.message
-      );
+      console.error(`[${tag}] PRESET REBUILD FAILED — the last good presets stay published; the watchdog retries:`, rebuildErr.message);
+      // Since 2026-12-04 a failed rebuild keeps the last good numbers
+      // published (save gate + serving guard), and the preset watchdog retries
+      // within 15 minutes, alerting only if it can't recover.
+      setTimeout(() => presetWatchdog('post-sync').catch(() => {}), 3 * 60 * 1000);
     }
 
     syncState = { status: 'done', lastSync, error: null };
@@ -8592,6 +8779,9 @@ function scheduleDailySync() {
     const recon = await reconcileSellerboard({ supabase, loadBrands, label: tag });
     return { ingest, cogs, recon };
   };
+  // Preset watchdog — keeps every period card a real, current rebuild.
+  cron.schedule('*/15 * * * *', () => { presetWatchdog('cron').catch(e => console.warn('[PresetWatchdog] failed:', e.message)); });
+  setTimeout(() => presetWatchdog('boot').catch(e => console.warn('[PresetWatchdog] boot check failed:', e.message)), 2 * 60 * 1000);
   cron.schedule('45 10 * * *', () => {
     runSellerboard('Sellerboard-10:45').catch(err => console.error('[Sellerboard] cron error:', err.message));
   });

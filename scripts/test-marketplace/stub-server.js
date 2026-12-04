@@ -29,7 +29,9 @@ const T = {
       mtd:       { label: 'Month to Date', startDate: mtdStart, endDate: mtdEnd, brands: { zellies: mkBm(1000, 100, 200, 300, 250, 50) } },
       last7d:    { label: 'Last 7 Days',   startDate: d(6),     endDate: y,      brands: { zellies: mkBm(700, 70, 140, 210, 175, 35) } },
       yesterday: { label: 'Yesterday',     startDate: y,        endDate: y,      brands: { zellies: mkBm(100, 10, 20, 30, 25, 5) } },
-      lastMonth: { label: 'Last Month',    startDate: '2026-08-01', endDate: '2026-08-31', brands: { zellies: mkBm(3000, 300, 600, 900, 750, 150) } },
+      // Real last-month dates: the serving guard (2026-12-04) live-builds any
+      // preset whose dates don't match the current period.
+      lastMonth: (() => { const { lastMonth } = require(ROOT + '/sync/amazon.js').getAllPresetRanges(); return { label: 'Last Month', startDate: lastMonth.startDate, endDate: lastMonth.endDate, brands: { zellies: mkBm(3000, 300, 600, 900, 750, 150) } }; })(),
     };
   })(), lastSync: null } }],
   daily_metrics: [

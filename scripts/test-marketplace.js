@@ -48,6 +48,7 @@ function run(label, file, args = []) {
     ['brand promo credits math', 'promo-credits.test.js'],
     ['promo credits in range payload', 'promo-credits-api.test.js'],
     ['degraded build never cached', 'degraded-build.test.js'],
+    ['preset store + save gate', 'preset-store.test.js'],
   ]) if (!run(label, path.join(DIR, file))) failures++;
 
   // Stub server for the API + page checks
@@ -63,6 +64,7 @@ function run(label, file, args = []) {
     ['/api/metrics payload',    path.join(DIR, 'metrics-api.test.js')],
     ['index.html scope math',   path.join(DIR, 'dashboard-scope.test.js')],
     ['brands/products/brand/report pages', path.join(DIR, 'pages.test.js')],
+    ['preset serving guard', path.join(DIR, 'preset-serving.test.js')],
     ['dashboard render harness', path.join(__dirname, 'test-dashboard-render.js')],
   ]) if (!run(label, file, [BASE])) failures++;
 

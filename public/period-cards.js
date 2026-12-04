@@ -54,7 +54,9 @@
   function aggregate(payload, brandsMeta, scopeBrandId) {
     const M = window.MpScope;
     const out = EMPTY();
-    if (!payload?.brands) return null;
+    // A preset the server couldn't rebuild or build live is flagged
+    // unavailable — show that, never a fabricated $0 (2026-12-04).
+    if (!payload?.brands || payload.unavailable) return null;
     const ids = scopeBrandId ? [scopeBrandId] : Object.keys(payload.brands);
     let any = false;
     let npSb = 0, npAllSb = true, npAny = false, skuNetSum = 0;
@@ -363,7 +365,7 @@
       }
       const p = presets[key];
       const met = aggregate(p, brandsMeta, ctx.scopeBrandId);
-      return cardHtml(key, met, p ? fmtRange(p.startDate, p.endDate) : '', idx, null, opts(key));
+      return cardHtml(key, met, p ? fmtRange(p.startDate, p.endDate) : '', idx, p?.unavailable ? 'data refreshing, check back in a few minutes' : null, opts(key));
     });
 
     el.innerHTML = grid(cards.join(''));

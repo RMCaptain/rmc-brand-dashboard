@@ -111,6 +111,24 @@ never carries them) with the covered share in the credit; three confirmations
 their fields change. UI: Promos page (`promos.html`, nav) + brand.html card,
 both `public/promo-credits.js`. `GET /api/promo-credits` = every brand.
 
+## Preset snapshots — integrity rules (incident 2026-12-04)
+Period cards / brand tables read per-period presets. On 2026-12-04 the single
+~6 MB `preset_metrics` row stopped saving (statement timeout), the write was
+unchecked, and the sync's raw S&T placeholders ($0, no byMp) stayed published.
+Rules now (`sync/presetStore.js`, server.js):
+- One row per preset (`preset:<key>`), meta in `main`. Every write checked +
+  retried; failures THROW. Never call supabase on preset_metrics directly.
+- The sync never publishes raw S&T presets; they are the rebuild's merge base.
+  Rebuilt presets carry `rebuiltAt`. Save gate: a preset without rebuiltAt/byMp
+  never replaces a valid stored one. A failed preset keeps its last good copy.
+- Serving guard (`servablePresets`): a missing/placeholder/wrong-dated preset
+  is built live per request (or served `unavailable`, never $0).
+- Watchdog every 15 min (+boot, +after a failed sync rebuild, +when the guard
+  fires): validity, dates, rebuilt-after-last-sync, Yesterday vs a fresh live
+  build; rebuilds and re-checks; Slack alert if unresolved (max 1 per 3h).
+  `POST /api/presets/check` runs it now; `/api/sync/status` → `presetHealth`.
+- Range scans retry pages on statement timeouts; degraded builds never cache.
+
 ## Cron Schedule (in-app, node-cron on Render)
 - 6/9/12 UTC — full SP-API sync
 - 7am UTC — Slack health digest (independent of sync)
