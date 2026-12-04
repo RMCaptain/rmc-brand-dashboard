@@ -7165,17 +7165,22 @@ app.get('/api/promo-credits/events/:id/claim.csv', async (req, res) => {
 // Read-only, NA credentials, marketplace CA|US, filtered server-side so the
 // MCP responses stay small. See sync/settlements.js.
 const settlementsApi = require('./sync/settlements');
-const spApiConfigured = () => !!(process.env.SP_API_CLIENT_ID && process.env.SP_API_CLIENT_SECRET && process.env.SP_API_REFRESH_TOKEN);
+// Per-marketplace credential check: UK reads RMCo Intl on the EU endpoint
+// (SP_API_*_EU), CA/US the NA account.
+const spApiConfigured = (marketplace) => {
+  const sfx = String(marketplace || '').toUpperCase() === 'UK' ? '_EU' : '';
+  return !!(process.env['SP_API_CLIENT_ID' + sfx] && process.env['SP_API_CLIENT_SECRET' + sfx] && process.env['SP_API_REFRESH_TOKEN' + sfx]);
+};
 
 app.get('/api/settlements', async (req, res) => {
-  if (!spApiConfigured()) return res.status(503).json({ error: 'SP-API credentials not configured' });
+  if (!spApiConfigured(req.query.marketplace)) return res.status(503).json({ error: `SP-API credentials not configured for ${req.query.marketplace || 'this marketplace'}` });
   try {
     res.json(await settlementsApi.listSettlements(req.query.marketplace, { limit: req.query.limit }));
   } catch (e) { console.error('[settlements]', e.message); res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/settlements/fees', async (req, res) => {
-  if (!spApiConfigured()) return res.status(503).json({ error: 'SP-API credentials not configured' });
+  if (!spApiConfigured(req.query.marketplace)) return res.status(503).json({ error: `SP-API credentials not configured for ${req.query.marketplace || 'this marketplace'}` });
   try {
     res.json(await settlementsApi.getSettlementFees(req.query.marketplace, {
       reportId: req.query.reportId, skuPrefix: req.query.skuPrefix, extraReportIds: req.query.extra || [],
@@ -7184,7 +7189,7 @@ app.get('/api/settlements/fees', async (req, res) => {
 });
 
 app.get('/api/fee-preview', async (req, res) => {
-  if (!spApiConfigured()) return res.status(503).json({ error: 'SP-API credentials not configured' });
+  if (!spApiConfigured(req.query.marketplace)) return res.status(503).json({ error: `SP-API credentials not configured for ${req.query.marketplace || 'this marketplace'}` });
   try {
     let asinSet = null;
     if (req.query.brandId) {

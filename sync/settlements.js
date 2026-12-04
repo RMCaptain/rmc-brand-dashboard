@@ -1,7 +1,9 @@
 'use strict';
 /**
  * Settlement + fee-preview readers for the FBA fee audit skill (Mike,
- * 2026-11-27). Read-only, NA credentials, marketplace CA|US.
+ * 2026-11-27). Read-only, marketplace CA|US|UK. CA/US read the NA seller
+ * account (NA endpoint); UK reads RMCo Intl, a separate seller account on the
+ * EU endpoint with its own credential set (SP_API_*_EU), and returns GBP.
  *
  *  - listSettlements:   Amazon's auto-generated V2 settlement flat files
  *                       (getReports — never createReport), newest first.
@@ -22,12 +24,13 @@ const MP = require('./marketplaces');
 
 const SETTLEMENT_TYPE = 'GET_V2_SETTLEMENT_REPORT_DATA_FLAT_FILE_V2';
 const FEE_PREVIEW_TYPE = 'GET_FBA_ESTIMATED_FBA_FEES_TXT_DATA';
-const CURRENCY_OF = { CA: 'CAD', US: 'USD' };
+const CURRENCY_OF = { CA: 'CAD', US: 'USD', UK: 'GBP' };
 
 function mpIdFor(marketplace) {
   const code = String(marketplace || '').toUpperCase();
-  if (!CURRENCY_OF[code]) throw new Error(`marketplace must be CA or US (got "${marketplace}")`);
-  return { code, mpId: MP.idByCode(code), currency: CURRENCY_OF[code] };
+  if (!CURRENCY_OF[code]) throw new Error(`marketplace must be CA, US or UK (got "${marketplace}")`);
+  const mpId = MP.idByCode(code);
+  return { code, mpId, currency: CURRENCY_OF[code], region: MP.byId(mpId)?.region || 'na' };
 }
 
 // ── TSV parsing (Amazon flat files: tab-separated, header row first) ────────
@@ -47,30 +50,31 @@ function parseTsv(text) {
 const num = v => { const n = parseFloat(String(v ?? '').replace(/,/g, '')); return Number.isFinite(n) ? n : 0; };
 
 // ── Report document cache ───────────────────────────────────────────────────
-const docCache = new Map();   // reportId → { header, rows, fetchedAt }
+const docCache = new Map();   // `${region}:${reportId}` → { header, rows, fetchedAt }
 const DOC_CACHE_MAX = 12;
-async function loadReportRows(reportId, token) {
-  const hit = docCache.get(reportId);
+async function loadReportRows(reportId, token, { region = 'na' } = {}) {
+  const key = `${region}:${reportId}`;
+  const hit = docCache.get(key);
   if (hit) return hit;
-  const res = await spRequest('GET', `/reports/2021-06-30/reports/${encodeURIComponent(reportId)}`, token);
+  const res = await spRequest('GET', `/reports/2021-06-30/reports/${encodeURIComponent(reportId)}`, token, null, 45000, { region });
   if (res.status === 403) throw new Error('SP-API 403 reading report — the app lacks the Finance & Accounting role (settlements) or Amazon Fulfillment role (fee preview)');
   if (res.status !== 200) throw new Error(`getReport ${reportId}: HTTP ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`);
   const docId = res.body.reportDocumentId;
   if (!docId) throw new Error(`report ${reportId} has no document (status ${res.body.processingStatus})`);
-  const parsed = parseTsv(await downloadReport(docId, token));
+  const parsed = parseTsv(await downloadReport(docId, token, { region }));
   parsed.fetchedAt = new Date().toISOString();
   parsed.createdTime = res.body.createdTime;
   parsed.processingEndTime = res.body.processingEndTime;
-  docCache.set(reportId, parsed);
+  docCache.set(key, parsed);
   if (docCache.size > DOC_CACHE_MAX) docCache.delete(docCache.keys().next().value);
   return parsed;
 }
 
-async function getReportsList(token, { reportTypes, mpId, pageSize = 20, processingStatuses = 'DONE', createdSince } = {}) {
+async function getReportsList(token, { reportTypes, mpId, pageSize = 20, processingStatuses = 'DONE', createdSince, region = 'na' } = {}) {
   const q = new URLSearchParams({ reportTypes, pageSize: String(pageSize), processingStatuses });
   if (mpId) q.set('marketplaceIds', mpId);
   if (createdSince) q.set('createdSince', createdSince);
-  const res = await spRequest('GET', `/reports/2021-06-30/reports?${q}`, token);
+  const res = await spRequest('GET', `/reports/2021-06-30/reports?${q}`, token, null, 45000, { region });
   if (res.status === 403) throw new Error('SP-API 403 listing reports — check the app roles (Finance & Accounting for settlements, Amazon Fulfillment for fee preview)');
   if (res.status !== 200) throw new Error(`getReports: HTTP ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`);
   return res.body.reports || [];
@@ -78,17 +82,17 @@ async function getReportsList(token, { reportTypes, mpId, pageSize = 20, process
 
 // ── 1. list_settlements ─────────────────────────────────────────────────────
 async function listSettlements(marketplace, { limit = 6 } = {}) {
-  const { mpId, currency, code } = mpIdFor(marketplace);
-  const token = await getAccessToken();
+  const { mpId, currency, code, region } = mpIdFor(marketplace);
+  const token = await getAccessToken(region);
   const cap = Math.max(1, Math.min(Number(limit) || 6, 20));
   // Over-fetch: the marketplaceIds filter is advisory for settlement files
   // (they are per settlement group), so confirm by the file's own currency.
-  const reports = await getReportsList(token, { reportTypes: SETTLEMENT_TYPE, mpId, pageSize: Math.min(cap * 3, 60) });
+  const reports = await getReportsList(token, { reportTypes: SETTLEMENT_TYPE, mpId, pageSize: Math.min(cap * 3, 60), region });
   const out = [];
   for (const r of reports) {
     if (out.length >= cap) break;
     try {
-      const doc = await loadReportRows(r.reportId, token);
+      const doc = await loadReportRows(r.reportId, token, { region });
       const head = doc.rows[0] || {};
       if ((head['currency'] || '').toUpperCase() !== currency) continue;
       out.push({
@@ -108,7 +112,7 @@ async function listSettlements(marketplace, { limit = 6 } = {}) {
     await sleep(300);
   }
   out.sort((a, b) => String(b.settlementEndDate || '').localeCompare(String(a.settlementEndDate || '')));
-  return { marketplace: code, currency, count: out.length, settlements: out };
+  return { marketplace: code, currency, region, count: out.length, settlements: out };
 }
 
 // ── 2. get_settlement_fees ──────────────────────────────────────────────────
@@ -155,14 +159,19 @@ function computeSettlementFees(auditedRows, extraRowSets, skuPrefix, { cap = 200
 }
 
 async function getSettlementFees(marketplace, { reportId, skuPrefix, extraReportIds = [] } = {}) {
-  const { code, currency } = mpIdFor(marketplace);
+  const { code, currency, region } = mpIdFor(marketplace);
   if (!reportId) throw new Error('reportId required');
   if (!skuPrefix) throw new Error('skuPrefix required (e.g. "ZE-")');
-  const token = await getAccessToken();
-  const audited = await loadReportRows(reportId, token);
+  const token = await getAccessToken(region);
+  const audited = await loadReportRows(reportId, token, { region });
+  // Wrong-account guard: a CA/US reportId asked for as UK (or the reverse)
+  // would 404 on the other endpoint; a same-account file in the wrong
+  // currency (CA vs US) is refused here.
+  const fileCurrency = (audited.rows[0]?.['currency'] || '').toUpperCase();
+  if (fileCurrency && fileCurrency !== currency) throw new Error(`settlement ${reportId} is in ${fileCurrency}, not ${currency} — pick a ${code} reportId from list_settlements`);
   const extras = [];
   for (const id of (Array.isArray(extraReportIds) ? extraReportIds : String(extraReportIds).split(',')).map(s => String(s).trim()).filter(Boolean)) {
-    try { extras.push((await loadReportRows(id, token)).rows); }
+    try { extras.push((await loadReportRows(id, token, { region })).rows); }
     catch (e) { console.warn(`[Settlements] extra ${id} skipped: ${e.message}`); }
   }
   const head = audited.rows[0] || {};
@@ -184,41 +193,52 @@ const DIM_COLS = ['longest-side', 'median-side', 'shortest-side', 'unit-of-dimen
 // in USD/in/lb). Verified 2026-11-27: the "CA" document carried USD rows for
 // SKUs listed in both stores. So: cache one document for the account and
 // filter ROWS per request — never pick a document per marketplace.
+// UK (RMCo Intl, EU account) works the same way: its document can carry a row
+// per SKU per EU store, and Zellies UK SKUs share the ZE- prefix with CA, so
+// the STORE column is what separates them, never the SKU prefix. A row whose
+// store names some other marketplace (DE, FR...) is null and never returned.
 const STORE_MATCH = {
+  UK: v => /^(uk|gb|amazon\.co\.uk|united kingdom|great britain)$/i.test(v) || /\.co\.uk$/i.test(v),
   CA: v => /^(ca|amazon\.ca|canada)$/i.test(v) || /\.ca$/i.test(v),
   US: v => /^(us|amazon\.com|united states)$/i.test(v) || /\.com$/i.test(v),
 };
+const CODE_BY_CURRENCY = { CAD: 'CA', USD: 'US', GBP: 'UK' };
 function rowMarketplace(r) {
-  const store = r['amazon-store'] || r['marketplace'] || r['marketplace-name'] || '';
-  if (store) { for (const code of Object.keys(STORE_MATCH)) if (STORE_MATCH[code](store.trim())) return code; }
-  const cur = (r['currency'] || '').toUpperCase();
-  return cur === 'CAD' ? 'CA' : cur === 'USD' ? 'US' : null;
+  const store = (r['amazon-store'] || r['marketplace'] || r['marketplace-name'] || '').trim();
+  if (store) {
+    for (const code of Object.keys(STORE_MATCH)) if (STORE_MATCH[code](store)) return code;
+    return null;   // a store we don't sell from as CA/US/UK — never guess from currency
+  }
+  return CODE_BY_CURRENCY[(r['currency'] || '').toUpperCase()] || null;
 }
 function previewCurrencyOf(rows) {
   for (const r of rows) { const c = (r['currency'] || '').toUpperCase(); if (c) return c; }
   return null;
 }
 
-let accountPreview = null;   // { at, reportId, generatedAt, header, rows } — one per NA account
-async function loadFeePreview(token, { force = false } = {}) {
-  if (!force && accountPreview && Date.now() - accountPreview.at < PREVIEW_TTL_MS) return accountPreview;
-  const recent = await getReportsList(token, { reportTypes: FEE_PREVIEW_TYPE, pageSize: 5, createdSince: new Date(Date.now() - 2 * 864e5).toISOString() });
+// One cached document per seller account (region): NA (CA+US), EU (UK).
+const accountPreview = {};   // region → { at, reportId, generatedAt, header, rows }
+const PREVIEW_MPS = { na: ['CA', 'US'], eu: ['UK'] };
+async function loadFeePreview(token, { force = false, region = 'na' } = {}) {
+  const cached = accountPreview[region];
+  if (!force && cached && Date.now() - cached.at < PREVIEW_TTL_MS) return cached;
+  const recent = await getReportsList(token, { reportTypes: FEE_PREVIEW_TYPE, pageSize: 5, createdSince: new Date(Date.now() - 2 * 864e5).toISOString(), region });
   let entry = null;
   for (const report of recent) {
     try {
-      const parsed = await loadReportRows(report.reportId, token);
+      const parsed = await loadReportRows(report.reportId, token, { region });
       if (!parsed.rows.length) continue;
       entry = { at: Date.now(), reportId: report.reportId, generatedAt: report.processingEndTime || report.createdTime, header: parsed.header, rows: parsed.rows };
       break;
     } catch (e) { console.warn(`[FeePreview] reusing ${report.reportId} failed: ${e.message}`); }
   }
   if (!entry) {
-    const id = await createReport(FEE_PREVIEW_TYPE, [MP.idByCode('CA'), MP.idByCode('US')], null, null, token);
-    const docId = await waitForReport(id, token, 20 * 60 * 1000);
-    const parsed = parseTsv(await downloadReport(docId, token));
+    const id = await createReport(FEE_PREVIEW_TYPE, PREVIEW_MPS[region].map(c => MP.idByCode(c)), null, null, token, { region });
+    const docId = await waitForReport(id, token, 20 * 60 * 1000, { region });
+    const parsed = parseTsv(await downloadReport(docId, token, { region }));
     entry = { at: Date.now(), reportId: id, generatedAt: new Date().toISOString(), header: parsed.header, rows: parsed.rows };
   }
-  accountPreview = entry;
+  accountPreview[region] = entry;
   return entry;
 }
 
@@ -239,17 +259,18 @@ function shapePreviewRows(rows, header, { skuPrefix, asinSet, marketplace } = {}
 }
 
 async function getFeePreview(marketplace, { skuPrefix, asinSet, brandId } = {}) {
-  const { code, currency } = mpIdFor(marketplace);
+  const { code, currency, region } = mpIdFor(marketplace);
   if (!skuPrefix && !asinSet) throw new Error('skuPrefix or brandId required');
-  const token = await getAccessToken();
-  const prev = await loadFeePreview(token);
+  const token = await getAccessToken(region);
+  const prev = await loadFeePreview(token, { region });
   const marketRows = prev.rows.filter(r => rowMarketplace(r) === code);
   if (!marketRows.length) throw new Error(`Fee Preview document ${prev.reportId} has no ${code} (${currency}) rows — nothing returned`);
   // Hard guard: every returned row must carry the marketplace's currency.
   const offCurrency = marketRows.filter(r => (r['currency'] || '').toUpperCase() !== currency);
   if (offCurrency.length) throw new Error(`Fee Preview ${code}: ${offCurrency.length} rows carry a currency other than ${currency} — refusing to mix marketplaces`);
   const shaped = shapePreviewRows(marketRows, prev.header, { skuPrefix, asinSet });
-  return { marketplace: code, currency, reportId: prev.reportId, reportGeneratedAt: prev.generatedAt, cachedAt: new Date(prev.at).toISOString(), skuPrefix: skuPrefix || null, brandId: brandId || null, count: shaped.rows.length, marketplaceRowsInDocument: marketRows.length, feeColumns: shaped.feeColumns, skus: shaped.rows };
+  const otherStores = prev.rows.length - marketRows.length;
+  return { marketplace: code, currency, region, otherStoreRowsExcluded: otherStores, reportId: prev.reportId, reportGeneratedAt: prev.generatedAt, cachedAt: new Date(prev.at).toISOString(), skuPrefix: skuPrefix || null, brandId: brandId || null, count: shaped.rows.length, marketplaceRowsInDocument: marketRows.length, feeColumns: shaped.feeColumns, skus: shaped.rows };
 }
 
 module.exports = { listSettlements, getSettlementFees, getFeePreview, computeSettlementFees, shapePreviewRows, parseTsv, previewCurrencyOf, rowMarketplace };

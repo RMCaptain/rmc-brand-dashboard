@@ -81,3 +81,30 @@ console.log('settlements: lines/credits math, prefix filter, blank-SKU mapping, 
   assert.strictEqual(us.rows.length, 1); assert.strictEqual(us.rows[0].currency, 'USD'); assert.strictEqual(us.rows[0]['unit-of-weight'], 'pounds'); assert.strictEqual(us.rows[0]['expected-fulfillment-fee-per-unit'], 3.47);
   console.log('account-wide fee-preview row routing OK');
 }
+
+// UK (RMCo Intl, EU account): store routing, not SKU prefix, separates
+// Zellies UK SKUs (ZE-...-UK) from CA ZE- SKUs; other EU stores never leak.
+{
+  const { rowMarketplace, shapePreviewRows, parseTsv } = require('../../sync/settlements');
+  assert.strictEqual(rowMarketplace({ 'amazon-store': 'UK', currency: 'GBP' }), 'UK');
+  assert.strictEqual(rowMarketplace({ 'amazon-store': 'amazon.co.uk', currency: 'GBP' }), 'UK');
+  assert.strictEqual(rowMarketplace({ 'amazon-store': 'GB', currency: 'GBP' }), 'UK');
+  assert.strictEqual(rowMarketplace({ 'amazon-store': 'DE', currency: 'EUR' }), null, 'another EU store is never UK');
+  assert.strictEqual(rowMarketplace({ 'amazon-store': 'amazon.de', currency: 'GBP' }), null, 'a named non-UK store wins over currency');
+  assert.strictEqual(rowMarketplace({ currency: 'GBP' }), 'UK', 'no store column: currency fallback');
+  const tsv = [
+    'sku\tasin\tamazon-store\tcurrency\tunit-of-dimension\tunit-of-weight\tyour-price\texpected-fulfillment-fee-per-unit',
+    'ZE-MINT-250-UK\tB004EB5C6I\tUK\tGBP\tcentimeters\tgrams\t12.99\t2.71',
+    'ZE-MINT-250-UK\tB004EB5C6I\tDE\tEUR\tcentimeters\tgrams\t14.99\t3.10',
+    'ZE-MINT-250\tB004EB5C6I\tCA\tCAD\tcentimeters\tgrams\t27.99\t5.21',
+  ].join('\n');
+  const p = parseTsv(tsv);
+  const uk = shapePreviewRows(p.rows, p.header, { skuPrefix: 'ZE-', marketplace: 'UK' });
+  assert.strictEqual(uk.rows.length, 1, 'only the Amazon.co.uk row');
+  assert.strictEqual(uk.rows[0].sku, 'ZE-MINT-250-UK');
+  assert.strictEqual(uk.rows[0].currency, 'GBP');
+  assert.strictEqual(uk.rows[0]['expected-fulfillment-fee-per-unit'], 2.71);
+  const ca = shapePreviewRows(p.rows, p.header, { skuPrefix: 'ZE-', marketplace: 'CA' });
+  assert.deepStrictEqual(ca.rows.map(r => r.sku), ['ZE-MINT-250']);
+  console.log('UK fee-preview store routing OK');
+}
