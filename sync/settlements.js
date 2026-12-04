@@ -75,7 +75,11 @@ async function getReportsList(token, { reportTypes, mpId, pageSize = 20, process
   if (mpId) q.set('marketplaceIds', mpId);
   if (createdSince) q.set('createdSince', createdSince);
   const res = await spRequest('GET', `/reports/2021-06-30/reports?${q}`, token, null, 45000, { region });
-  if (res.status === 403) throw new Error('SP-API 403 listing reports — check the app roles (Finance & Accounting for settlements, Amazon Fulfillment for fee preview)');
+  if (res.status === 403) {
+    const e = new Error(`SP-API 403 listing ${reportTypes} (${region.toUpperCase()} account) — check the app roles (Finance & Accounting for settlements, Amazon Fulfillment for fee preview). Amazon said: ${JSON.stringify(res.body).slice(0, 300)}`);
+    e.status = 403;
+    throw e;
+  }
   if (res.status !== 200) throw new Error(`getReports: HTTP ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`);
   return res.body.reports || [];
 }
@@ -222,7 +226,11 @@ const PREVIEW_MPS = { na: ['CA', 'US'], eu: ['UK'] };
 async function loadFeePreview(token, { force = false, region = 'na' } = {}) {
   const cached = accountPreview[region];
   if (!force && cached && Date.now() - cached.at < PREVIEW_TTL_MS) return cached;
-  const recent = await getReportsList(token, { reportTypes: FEE_PREVIEW_TYPE, pageSize: 5, createdSince: new Date(Date.now() - 2 * 864e5).toISOString(), region });
+  // Reusing a recent document needs getReports; if that's refused, go
+  // straight to createReport (its own error then names the real problem).
+  let recent = [];
+  try { recent = await getReportsList(token, { reportTypes: FEE_PREVIEW_TYPE, pageSize: 5, createdSince: new Date(Date.now() - 2 * 864e5).toISOString(), region }); }
+  catch (e) { if (e.status !== 403) throw e; console.warn(`[FeePreview] ${region}: ${e.message} — requesting a fresh report`); }
   let entry = null;
   for (const report of recent) {
     try {
