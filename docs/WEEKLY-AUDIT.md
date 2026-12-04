@@ -20,6 +20,13 @@ Rules that apply to every audit:
 - `/api/sync/status`: `lastSync` within 24h, `presetRebuild.ok` true,
   `ordersToday.updatedAt` fresh (stale = poller frozen), `spApiRegions`
   (eu=false means UK traffic is still blocked on credentials).
+- Period-card integrity (incident 2026-12-04): `POST /api/presets/check` →
+  `ok: true`, no issues. Every `preset:<key>` row in `preset_metrics` has
+  `rebuiltAt` after `main.lastSync`, correct dates, and is under ~1.5 MB
+  (growth toward the write timeout is the early warning). Yesterday / MTD /
+  last-month preset totals must equal `sellerboard_daily` per marketplace
+  (ORDER the scan — unordered offset paging double-counts). Note any
+  watchdog heals or Slack alerts from the week.
 - Boot migrations: every file in `BOOT_MIGRATIONS` applied (spot-check
   new columns exist via a select).
 - Cron coverage: Sellerboard feed ingest ran (10:45/12:45 UTC) — latest
