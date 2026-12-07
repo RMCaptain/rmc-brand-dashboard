@@ -3277,8 +3277,26 @@ app.get('/api/metrics/today', async (req, res) => {
 // Callers pass the ESTIMATED byAsin (getEstimatedState / byAsinEstimated from
 // computeDayFromOrders) — Pending-order revenue is already priced via the
 // estimateDay ladder, so no extrapolation happens here.
-async function persistOrdersDay(date, byAsin, { allowClear = true, force = false } = {}) {
-  if (!date || !byAsin || Object.keys(byAsin).length === 0) return 0;
+// Why the last persist of each day wrote what it did (diagnostics for
+// /api/orders/repull — a write that silently returned 0 kept partial days in
+// place for a week, audit 2026-12-07).
+const persistOutcome = {};   // date → { at, written, reason }
+const PERSIST_RETRYABLE = /timeout|schema cache|fetch failed|ECONNRESET|socket|502|503|504/i;
+async function withDbRetry(fn, label) {
+  for (let attempt = 1; ; attempt++) {
+    const res = await fn();
+    if (!res.error || attempt >= 4 || !PERSIST_RETRYABLE.test(res.error.message || '')) return res;
+    console.warn(`[Orders] ${label}: ${res.error.message} — retry ${attempt}/3`);
+    await new Promise(r => setTimeout(r, attempt * 3000));
+  }
+}
+async function persistOrdersDay(date, byAsin, opts = {}) {
+  const out = await persistOrdersDayInner(date, byAsin, opts);
+  persistOutcome[date] = { at: new Date().toISOString(), ...out };
+  return out.written;
+}
+async function persistOrdersDayInner(date, byAsin, { allowClear = true, force = false } = {}) {
+  if (!date || !byAsin || Object.keys(byAsin).length === 0) return { written: 0, reason: 'empty pull' };
   const { brands } = await loadBrands();
   const asinBrand = {};
   for (const b of brands) for (const a of (b.asins || [])) asinBrand[a] = b.id;
@@ -3299,32 +3317,32 @@ async function persistOrdersDay(date, byAsin, { allowClear = true, force = false
       revenue_cad: Math.round(num(d.revenueCad) * 100) / 100,
       revenue_usd: Math.round(num(d.revenueUsd) * 100) / 100,
     }));
-  if (rows.length === 0) return 0;
+  if (rows.length === 0) return { written: 0, reason: 'no rows with units or revenue' };
 
   // Shrink guard (sync/dayWriteGuard): a partial Orders pull must never
   // overwrite a fuller day — Nov 28 2026 went 406 → 243 CA units this way.
   {
     const existing = [];
     for (let off = 0; ; off += 1000) {
-      const { data: ex, error: exErr } = await supabase.from('daily_metrics')
-        .select('asin,units').eq('date', date).order('asin', { ascending: true }).range(off, off + 999);
-      if (exErr) { console.warn(`[Orders] ${date}: shrink-guard read failed (${exErr.message}) — not writing`); return 0; }
+      const { data: ex, error: exErr } = await withDbRetry(() => supabase.from('daily_metrics')
+        .select('asin,units').eq('date', date).order('asin', { ascending: true }).range(off, off + 999), `${date} shrink-guard read`);
+      if (exErr) { console.warn(`[Orders] ${date}: shrink-guard read failed (${exErr.message}) — not writing`); return { written: 0, reason: `shrink-guard read failed: ${exErr.message}` }; }
       existing.push(...(ex || []));
       if (!ex || ex.length < 1000) break;
     }
     const g = require('./sync/dayWriteGuard').guardDayWrite(existing, rows, { incomplete: !allowClear, force });
     if (!g.ok) {
       console.warn(`[Orders] ${date}: write REFUSED by shrink guard — ${g.reason}. Existing data kept.`);
-      return 0;
+      return { written: 0, reason: `shrink guard: ${g.reason}` };
     }
     if (g.keptLower) console.warn(`[Orders] ${date}: incomplete pull — kept ${g.keptLower} existing ASIN rows that this pull under-counted`);
     rows.length = 0; rows.push(...g.rows);
-    if (rows.length === 0) return 0;
+    if (rows.length === 0) return { written: 0, reason: 'guard kept every existing row (incomplete pull)' };
   }
 
-  const { error } = await supabase
+  const { error } = await withDbRetry(() => supabase
     .from('daily_metrics')
-    .upsert(rows, { onConflict: 'asin,date' });
+    .upsert(rows, { onConflict: 'asin,date' }), `${date} upsert`);
   if (error) {
     // A failed day-write is silent revenue loss on every dashboard view —
     // surface it where someone will actually see it.
@@ -3334,7 +3352,7 @@ async function persistOrdersDay(date, byAsin, { allowClear = true, force = false
       `:rotating_light: *daily_metrics write failed for ${date}* — revenue for that day is stale until a reconcile succeeds.`,
       error.message
     );
-    return 0;
+    return { written: 0, reason: `upsert failed: ${error.message}` };
   }
 
   // Clear orders-owned columns on rows this rebuild no longer produces. An
@@ -3390,7 +3408,7 @@ async function persistOrdersDay(date, byAsin, { allowClear = true, force = false
   const metricsMp = require('./sync/metricsMp');
   await metricsMp.replaceDay(supabase, date, 'orders', metricsMp.ordersRows(date, byAsin, asinBrand), `orders ${date}`);
 
-  return rows.length;
+  return { written: rows.length, reason: 'ok' };
 }
 
 // Write the orders poller's current today state into daily_metrics. Lets the today
@@ -3533,7 +3551,7 @@ app.post('/api/orders/repull', (req, res) => {
       await persistBrandOrderCounts(date, r.orderContrib);
       clearRangeCache();
     }
-    return { date, orderCount: r.orderCount, units: sum(r.byAsin), sellerboardUnits: sbUnits, unrecoveredOrders: r.unrecoveredOrders, diagnostics: r.diagnostics, written };
+    return { date, orderCount: r.orderCount, units: sum(r.byAsin), sellerboardUnits: sbUnits, unrecoveredOrders: r.unrecoveredOrders, diagnostics: r.diagnostics, written, persist: persistOutcome[date] || null };
   }).then(result => Object.assign(job, { state: 'done', finishedAt: new Date().toISOString(), result }))
     .catch(e => { console.error('[orders/repull]', e.message); Object.assign(job, { state: 'error', finishedAt: new Date().toISOString(), error: e.message }); });
   res.status(202).json({ started: true, date, write, poll: `/api/orders/repull/status?date=${date}` });
@@ -3546,7 +3564,7 @@ app.post('/api/orders/heal', (req, res) => {
 });
 app.get('/api/orders/repull/status', (req, res) => {
   const date = String(req.query.date || '');
-  res.json(date ? (orderRepullJobs[date] || { state: 'none' }) : orderRepullJobs);
+  res.json(date ? { ...(orderRepullJobs[date] || { state: 'none' }), lastPersist: persistOutcome[date] || null } : { jobs: orderRepullJobs, lastPersist: persistOutcome });
 });
 
 // Day re-pulls run ONE AT A TIME. Each is a full Orders pull (~15 min at
