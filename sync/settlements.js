@@ -281,4 +281,34 @@ async function getFeePreview(marketplace, { skuPrefix, asinSet, brandId } = {}) 
   return { marketplace: code, currency, region, otherStoreRowsExcluded: otherStores, reportId: prev.reportId, reportGeneratedAt: prev.generatedAt, cachedAt: new Date(prev.at).toISOString(), skuPrefix: skuPrefix || null, brandId: brandId || null, count: shaped.rows.length, marketplaceRowsInDocument: marketRows.length, feeColumns: shaped.feeColumns, skus: shaped.rows };
 }
 
-module.exports = { listSettlements, getSettlementFees, getFeePreview, computeSettlementFees, shapePreviewRows, parseTsv, previewCurrencyOf, rowMarketplace };
+// ── Settlement breakdown (promo audit, 2026-12-07) ──────────────────────────
+// Totals per transaction-type / amount-type / amount-description for one
+// settlement, plus the raw rows whose description matches `match` (default:
+// deal / coupon / promotion / lightning / vine). Read-only.
+async function summarizeSettlement(marketplace, { reportId, match } = {}) {
+  const { code, currency, region } = mpIdFor(marketplace);
+  if (!reportId) throw new Error('reportId required');
+  const token = await getAccessToken(region);
+  const doc = await loadReportRows(reportId, token, { region });
+  const re = new RegExp(match || 'deal|coupon|promo|lightning|vine|event', 'i');
+  const totals = {};
+  const matches = [];
+  for (const r of doc.rows.slice(1)) {
+    const key = [r['transaction-type'] || '', r['amount-type'] || '', r['amount-description'] || ''].join(' | ');
+    const t = totals[key] || (totals[key] = { count: 0, amount: 0 });
+    t.count++; t.amount += num(r['amount']);
+    if (re.test(key) && matches.length < 500) {
+      matches.push({ postedDate: r['posted-date'] || r['posted-date-time'] || null, transactionType: r['transaction-type'], amountType: r['amount-type'], amountDescription: r['amount-description'], amount: num(r['amount']), sku: r['sku'] || null, orderId: r['order-id'] || null, promotionId: r['promotion-id'] || null });
+    }
+  }
+  const head = doc.rows[0] || {};
+  return {
+    marketplace: code, currency: head['currency'] || currency, reportId,
+    settlementStartDate: head['settlement-start-date'] || null, settlementEndDate: head['settlement-end-date'] || null,
+    columns: doc.header,
+    totals: Object.entries(totals).map(([k, v]) => ({ key: k, count: v.count, amount: Math.round(v.amount * 100) / 100 })).sort((a, b) => a.amount - b.amount),
+    matches,
+  };
+}
+
+module.exports = { summarizeSettlement, listSettlements, getSettlementFees, getFeePreview, computeSettlementFees, shapePreviewRows, parseTsv, previewCurrencyOf, rowMarketplace };

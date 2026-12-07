@@ -7485,6 +7485,12 @@ app.get('/api/settlements', async (req, res) => {
   } catch (e) { console.error('[settlements]', e.message); res.status(500).json({ error: e.message }); }
 });
 
+app.get('/api/settlements/summary', async (req, res) => {
+  if (!spApiConfigured(req.query.marketplace)) return res.status(503).json({ error: `SP-API credentials not configured for ${req.query.marketplace || 'this marketplace'}` });
+  try { res.json(await settlementsApi.summarizeSettlement(req.query.marketplace, { reportId: req.query.reportId, match: req.query.match })); }
+  catch (e) { console.error('[settlements/summary]', e.message); res.status(500).json({ error: e.message }); }
+});
+
 app.get('/api/settlements/fees', async (req, res) => {
   if (!spApiConfigured(req.query.marketplace)) return res.status(503).json({ error: `SP-API credentials not configured for ${req.query.marketplace || 'this marketplace'}` });
   try {
