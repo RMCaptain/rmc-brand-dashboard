@@ -242,6 +242,8 @@ async function fetchAndProcess(token, params, mpId, target) {
     }
     if (res.status !== 200) {
       console.warn(`[Orders] Unexpected ${res.status}:`, JSON.stringify(res.body || {}).slice(0, 200));
+      // Kept for diagnostics (POST /api/orders/repull returns them).
+      (target.listErrors = target.listErrors || []).push({ mp: mpId, status: res.status, page: totalOrders, body: JSON.stringify(res.body || {}).slice(0, 300) });
       // CRITICAL: mark the pull incomplete. Abandoning pagination mid-list
       // silently returned a partial order set; downstream, the stale-row
       // clear then ZEROED every ASIN the missing pages would have produced
@@ -505,6 +507,12 @@ async function computeDayFromOrders(pstDate, token = null) {
     // itself was cut short by a non-200 — either way, absence from this pull
     // proves nothing and callers must not clear stale rows on it.
     unrecoveredOrders: target.failedOrderIds.size + (target.listTruncated ? 1 : 0),
+    diagnostics: {
+      listTruncated: !!target.listTruncated,
+      listErrors: target.listErrors || [],
+      failedOrders: target.failedOrderIds.size,
+      seenOrders: target.seenOrderIds.size,
+    },
   };
 }
 

@@ -172,6 +172,7 @@ const ADMIN_ONLY = [
   ['POST',   /^\/api\/brands\/[^/]+\/asins\/bulk-move$/],
   ['GET',    /^\/api\/admin\/mcp-url$/],
   ['POST',   /^\/api\/traffic\/refresh$/],
+  ['POST',   /^\/api\/orders\/repull$/],
   ['PUT',    /^\/api\/promo-credits\/[^/]+\/rule$/],   // negotiated brand terms
 ];
 app.use((req, res, next) => {
@@ -3456,6 +3457,32 @@ async function persistBrandOrderCounts(date, orderContrib) {
 // authoritative units/revenue. Idempotent; refuses to write when the API
 // returns nothing (rate limit must not wipe a populated day). Returns true
 // on a successful write.
+// Admin: re-pull ONE PST day from the Orders API, persist it (shrink guard
+// still applies), and return the pull's diagnostics — Amazon errors,
+// truncation, units per marketplace — next to Sellerboard's units for the
+// same day. Added by the 2026-12-07 audit: Amazon-side days had been landing
+// partial since Dec 2 and the reason only existed in Render logs.
+app.post('/api/orders/repull', async (req, res) => {
+  const date = String(req.query.date || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'date=YYYY-MM-DD required' });
+  try {
+    const r = await ordersPoller.computeDayFromOrders(date);
+    const sum = by => Object.values(by || {}).reduce((t, d) => ({ ca: t.ca + (d.unitsCa || 0), us: t.us + (d.unitsUs || 0) }), { ca: 0, us: 0 });
+    const units = sum(r.byAsin);
+    const { data: sbRows } = await supabase.from('sellerboard_daily').select('mp_id,units').eq('date', date).limit(5000);
+    const sbUnits = { ca: 0, us: 0 };
+    for (const x of sbRows || []) { if (x.mp_id === 'A2EUQ1WTGCTBG2') sbUnits.ca += x.units || 0; else if (x.mp_id === 'ATVPDKIKX0DER') sbUnits.us += x.units || 0; }
+    let written = 0;
+    const write = req.query.write !== '0';
+    if (write && Object.keys(r.byAsin || {}).length) {
+      written = await persistOrdersDay(date, r.byAsinEstimated || r.byAsin, { allowClear: !r.unrecoveredOrders });
+      await persistBrandOrderCounts(date, r.orderContrib);
+      clearRangeCache();
+    }
+    res.json({ date, orderCount: r.orderCount, units, sellerboardUnits: sbUnits, unrecoveredOrders: r.unrecoveredOrders, diagnostics: r.diagnostics, written });
+  } catch (e) { console.error('[orders/repull]', e.message); res.status(500).json({ error: e.message }); }
+});
+
 async function reconcileDayFromOrders(pstDate, tag = 'Reconcile') {
   try {
     const { byAsin, byAsinEstimated, orderCount, orderContrib, estimateMeta, unrecoveredOrders } =
