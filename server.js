@@ -3462,25 +3462,35 @@ async function persistBrandOrderCounts(date, orderContrib) {
 // truncation, units per marketplace — next to Sellerboard's units for the
 // same day. Added by the 2026-12-07 audit: Amazon-side days had been landing
 // partial since Dec 2 and the reason only existed in Render logs.
-app.post('/api/orders/repull', async (req, res) => {
+const orderRepullJobs = {};   // date → { state, startedAt, finishedAt, result | error }
+app.post('/api/orders/repull', (req, res) => {
   const date = String(req.query.date || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'date=YYYY-MM-DD required' });
-  try {
+  if (orderRepullJobs[date]?.state === 'running') return res.status(409).json({ error: 'already running', job: orderRepullJobs[date] });
+  const write = req.query.write !== '0';
+  const job = orderRepullJobs[date] = { state: 'running', write, startedAt: new Date().toISOString() };
+  // A full day pull takes 5-10 min (Orders API quota) — run it detached and
+  // poll GET /api/orders/repull/status?date=.
+  (async () => {
     const r = await ordersPoller.computeDayFromOrders(date);
     const sum = by => Object.values(by || {}).reduce((t, d) => ({ ca: t.ca + (d.unitsCa || 0), us: t.us + (d.unitsUs || 0) }), { ca: 0, us: 0 });
-    const units = sum(r.byAsin);
     const { data: sbRows } = await supabase.from('sellerboard_daily').select('mp_id,units').eq('date', date).limit(5000);
     const sbUnits = { ca: 0, us: 0 };
     for (const x of sbRows || []) { if (x.mp_id === 'A2EUQ1WTGCTBG2') sbUnits.ca += x.units || 0; else if (x.mp_id === 'ATVPDKIKX0DER') sbUnits.us += x.units || 0; }
     let written = 0;
-    const write = req.query.write !== '0';
     if (write && Object.keys(r.byAsin || {}).length) {
       written = await persistOrdersDay(date, r.byAsinEstimated || r.byAsin, { allowClear: !r.unrecoveredOrders });
       await persistBrandOrderCounts(date, r.orderContrib);
       clearRangeCache();
     }
-    res.json({ date, orderCount: r.orderCount, units, sellerboardUnits: sbUnits, unrecoveredOrders: r.unrecoveredOrders, diagnostics: r.diagnostics, written });
-  } catch (e) { console.error('[orders/repull]', e.message); res.status(500).json({ error: e.message }); }
+    return { date, orderCount: r.orderCount, units: sum(r.byAsin), sellerboardUnits: sbUnits, unrecoveredOrders: r.unrecoveredOrders, diagnostics: r.diagnostics, written };
+  })().then(result => Object.assign(job, { state: 'done', finishedAt: new Date().toISOString(), result }))
+    .catch(e => { console.error('[orders/repull]', e.message); Object.assign(job, { state: 'error', finishedAt: new Date().toISOString(), error: e.message }); });
+  res.status(202).json({ started: true, date, write, poll: `/api/orders/repull/status?date=${date}` });
+});
+app.get('/api/orders/repull/status', (req, res) => {
+  const date = String(req.query.date || '');
+  res.json(date ? (orderRepullJobs[date] || { state: 'none' }) : orderRepullJobs);
 });
 
 async function reconcileDayFromOrders(pstDate, tag = 'Reconcile') {
