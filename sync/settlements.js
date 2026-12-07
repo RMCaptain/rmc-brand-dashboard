@@ -61,7 +61,16 @@ async function loadReportRows(reportId, token, { region = 'na' } = {}) {
   if (res.status !== 200) throw new Error(`getReport ${reportId}: HTTP ${res.status} ${JSON.stringify(res.body).slice(0, 200)}`);
   const docId = res.body.reportDocumentId;
   if (!docId) throw new Error(`report ${reportId} has no document (status ${res.body.processingStatus})`);
-  const parsed = parseTsv(await downloadReport(docId, token, { region }));
+  let text;
+  for (let attempt = 1; ; attempt++) {
+    try { text = await downloadReport(docId, token, { region }); break; }
+    catch (e) {
+      if (attempt >= 4 || !/QuotaExceeded|429/.test(e.message)) throw e;
+      console.warn(`[Settlements] document quota hit (${reportId}) — retry ${attempt}/3 in ${attempt * 20}s`);
+      await sleep(attempt * 20000);
+    }
+  }
+  const parsed = parseTsv(text);
   parsed.fetchedAt = new Date().toISOString();
   parsed.createdTime = res.body.createdTime;
   parsed.processingEndTime = res.body.processingEndTime;
@@ -350,16 +359,22 @@ async function getDealFees(marketplace, { from, to } = {}) {
   const { code, currency, region } = mpIdFor(marketplace);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(from || '') || !/^\d{4}-\d{2}-\d{2}$/.test(to || '')) throw new Error('from and to (YYYY-MM-DD) required — the event dates');
   const scanTo = new Date(Date.parse(to + 'T00:00:00Z') + 21 * 864e5).toISOString().slice(0, 10);
-  const listed = await listSettlements(code, { limit: 20 });
+  // Pick settlements by the report's own data window (report metadata) and
+  // download ONLY those — reading every file to find its dates ran into
+  // Amazon's getReportDocument quota.
   const token = await getAccessToken(region);
+  const { mpId } = mpIdFor(code);
+  const reports = await getReportsList(token, { reportTypes: SETTLEMENT_TYPE, mpId, pageSize: 40, region });
   const used = [];
   const rows = [];
-  for (const st of listed.settlements) {
-    const s = settlementDate(st.settlementStartDate), e = settlementDate(st.settlementEndDate);
+  for (const rep of reports) {
+    const s = String(rep.dataStartTime || '').slice(0, 10), e = String(rep.dataEndTime || '').slice(0, 10);
     if (!s || !e || e < from || s > scanTo) continue;
-    const doc = await loadReportRows(st.reportId, token, { region });
+    const doc = await loadReportRows(rep.reportId, token, { region });
+    if ((doc.rows[0]?.['currency'] || '').toUpperCase() !== currency) continue;   // other settlement group
     rows.push(...doc.rows);
-    used.push({ reportId: st.reportId, start: s, end: e });
+    used.push({ reportId: rep.reportId, start: s, end: e });
+    await sleep(500);
   }
   const deals = collectDealFees(rows, { from, to: scanTo });
   const sum = k => Math.round(deals.filter(d => d.kind === k).reduce((t, d) => t + d.total, 0) * 100) / 100;
