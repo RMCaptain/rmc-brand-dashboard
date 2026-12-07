@@ -165,7 +165,10 @@
       && (!state.filter.status || (state.filter.status === 'unconfirmed' ? !confirmedAll(e) && e.status === 'draft' : e.status === state.filter.status)));
     const open = state.events.find(e => e.id === state.openId);
     el.innerHTML = msg + (state.mode === 'all' ? summary() + filters() : '') + ruleBlock() + table(events)
-      + (state.creating ? createForm() : `<button class="btn-primary mt-4" style="font-size:12px" data-pc="newEvent">New event</button>`)
+      + (state.creating ? createForm() : `<div class="mt-4 flex items-center gap-3 flex-wrap">
+          <span class="text-xs" style="color:var(--text-2)">To log an event: paste the Seller Central deal screenshots into Claude (RMC App connector) and say "log these as promo events". Claude reads the deals, pulls Amazon's actual deal fees and drafts the claim here.</span>
+          <button class="btn-ghost" style="font-size:11px;padding:4px 10px" data-pc="newEvent">Add manually</button>
+        </div>`)
       + (open ? detail(open) : '');
   }
 

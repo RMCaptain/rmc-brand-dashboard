@@ -311,4 +311,59 @@ async function summarizeSettlement(marketplace, { reportId, match } = {}) {
   };
 }
 
-module.exports = { summarizeSettlement, listSettlements, getSettlementFees, getFeePreview, computeSettlementFees, shapePreviewRows, parseTsv, previewCurrencyOf, rowMarketplace };
+// ── Deal / coupon fees per deal (promo credits, 2026-12-07) ─────────────────
+// Amazon books each deal's fees as AmazonFees rows: "Deal Participation Fee"
+// (flat per deal) and "Deal Performance Based Fee" (% of the deal's sales),
+// keyed by the deal's UUID in the order-id column, no SKU/ASIN. Fees post a
+// few days AFTER the deal ends, so the scan runs to `to` + 21 days. Coupons
+// follow the same shape ("Coupon Participation/Performance Based Fee").
+function settlementDate(v) {
+  const s = String(v || '').trim();
+  let m = s.match(/^(\d{2})\.(\d{2})\.(\d{4})/);           // CA/UK: dd.mm.yyyy
+  if (m) return `${m[3]}-${m[2]}-${m[1]}`;
+  m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);                   // US: yyyy-mm-dd
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+}
+function collectDealFees(rows, { from, to }) {
+  const deals = {};
+  for (const r of rows) {
+    if ((r['transaction-type'] || '') !== 'AmazonFees') continue;
+    const at = r['amount-type'] || '';
+    const kind = /^Deal /i.test(at) ? 'deal' : /^Coupon /i.test(at) ? 'coupon' : null;
+    if (!kind) continue;
+    const posted = settlementDate(r['posted-date'] || r['posted-date-time']);
+    if (from && posted && posted < from) continue;
+    if (to && posted && posted > to) continue;
+    const id = r['order-id'] || '(no id)';
+    const d = deals[id] || (deals[id] = { dealId: id, kind, participationFee: 0, performanceFee: 0, otherFee: 0, postedDates: [] });
+    const amt = -num(r['amount']);   // fees are negative in the file; report as positive cost
+    if (/Participation/i.test(at)) d.participationFee += amt;
+    else if (/Performance/i.test(at)) d.performanceFee += amt;
+    else d.otherFee += amt;
+    if (posted && !d.postedDates.includes(posted)) d.postedDates.push(posted);
+  }
+  const r2 = v => Math.round(v * 100) / 100;
+  return Object.values(deals).map(d => ({ ...d, participationFee: r2(d.participationFee), performanceFee: r2(d.performanceFee), otherFee: r2(d.otherFee), total: r2(d.participationFee + d.performanceFee + d.otherFee) }))
+    .sort((a, b) => b.total - a.total);
+}
+async function getDealFees(marketplace, { from, to } = {}) {
+  const { code, currency, region } = mpIdFor(marketplace);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from || '') || !/^\d{4}-\d{2}-\d{2}$/.test(to || '')) throw new Error('from and to (YYYY-MM-DD) required — the event dates');
+  const scanTo = new Date(Date.parse(to + 'T00:00:00Z') + 21 * 864e5).toISOString().slice(0, 10);
+  const listed = await listSettlements(code, { limit: 20 });
+  const token = await getAccessToken(region);
+  const used = [];
+  const rows = [];
+  for (const st of listed.settlements) {
+    const s = settlementDate(st.settlementStartDate), e = settlementDate(st.settlementEndDate);
+    if (!s || !e || e < from || s > scanTo) continue;
+    const doc = await loadReportRows(st.reportId, token, { region });
+    rows.push(...doc.rows);
+    used.push({ reportId: st.reportId, start: s, end: e });
+  }
+  const deals = collectDealFees(rows, { from, to: scanTo });
+  const sum = k => Math.round(deals.filter(d => d.kind === k).reduce((t, d) => t + d.total, 0) * 100) / 100;
+  return { marketplace: code, currency, eventFrom: from, eventTo: to, feesPostedThrough: scanTo, settlementsScanned: used, dealCount: deals.filter(d => d.kind === 'deal').length, couponCount: deals.filter(d => d.kind === 'coupon').length, dealFeesTotal: sum('deal'), couponFeesTotal: sum('coupon'), deals };
+}
+
+module.exports = { getDealFees, collectDealFees, settlementDate, summarizeSettlement, listSettlements, getSettlementFees, getFeePreview, computeSettlementFees, shapePreviewRows, parseTsv, previewCurrencyOf, rowMarketplace };

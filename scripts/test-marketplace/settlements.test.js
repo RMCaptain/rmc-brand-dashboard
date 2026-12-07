@@ -108,3 +108,23 @@ console.log('settlements: lines/credits math, prefix filter, blank-SKU mapping, 
   assert.deepStrictEqual(ca.rows.map(r => r.sku), ['ZE-MINT-250']);
   console.log('UK fee-preview store routing OK');
 }
+
+// Deal / coupon fees per deal from settlement rows (promo credits, 2026-12-07).
+{
+  const { collectDealFees, settlementDate } = require('../../sync/settlements');
+  assert.strictEqual(settlementDate('01.12.2026 10:11:12 UTC'), '2026-12-01');
+  assert.strictEqual(settlementDate('2026-12-03 03:00:00 UTC'), '2026-12-03');
+  const rows = [
+    { 'transaction-type': 'AmazonFees', 'amount-type': 'Deal Participation Fee', amount: '-10', 'order-id': 'd1', 'posted-date': '01.12.2026' },
+    { 'transaction-type': 'AmazonFees', 'amount-type': 'Deal Performance Based Fee', amount: '-96.43', 'order-id': 'd1', 'posted-date': '01.12.2026' },
+    { 'transaction-type': 'AmazonFees', 'amount-type': 'Deal Participation Fee', amount: '-10', 'order-id': 'd2', 'posted-date': '03.12.2026' },
+    { 'transaction-type': 'AmazonFees', 'amount-type': 'Coupon Performance Based Fee', amount: '-29.81', 'order-id': 'c1', 'posted-date': '27.11.2026' },
+    { 'transaction-type': 'AmazonFees', 'amount-type': 'Deal Participation Fee', amount: '-10', 'order-id': 'old', 'posted-date': '01.10.2026' },
+    { 'transaction-type': 'Order', 'amount-type': 'ItemPrice', amount: '20', 'order-id': '701-1' },
+  ];
+  const deals = collectDealFees(rows, { from: '2026-11-27', to: '2026-12-22' });
+  assert.deepStrictEqual(deals.map(d => [d.dealId, d.kind, d.total]), [['d1', 'deal', 106.43], ['c1', 'coupon', 29.81], ['d2', 'deal', 10]]);
+  assert.strictEqual(deals[0].performanceFee, 96.43);
+  assert.ok(!deals.some(d => d.dealId === 'old'), 'fees posted outside the window excluded');
+  console.log('deal fee collection OK');
+}

@@ -1223,6 +1223,8 @@ app.put('/api/po/settings', async (req, res) => {
 // then a generic 'team' label. (req.user was never set by anything — every
 // audit entry used to read 'anonymous'.)
 function actorFrom(req) {
+  // Loopback callers (the claude.ai connector) name themselves via x-rmc-actor.
+  if (req.teamUser?.email === 'internal@loopback' && req.headers['x-rmc-actor']) return String(req.headers['x-rmc-actor']).slice(0, 80);
   return req.teamUser?.email || req.headers['x-rmc-actor'] || req.headers['x-rmc-user'] || 'team';
 }
 
@@ -7483,6 +7485,12 @@ app.get('/api/settlements', async (req, res) => {
   try {
     res.json(await settlementsApi.listSettlements(req.query.marketplace, { limit: req.query.limit }));
   } catch (e) { console.error('[settlements]', e.message); res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/settlements/deal-fees', async (req, res) => {
+  if (!spApiConfigured(req.query.marketplace)) return res.status(503).json({ error: `SP-API credentials not configured for ${req.query.marketplace || 'this marketplace'}` });
+  try { res.json(await settlementsApi.getDealFees(req.query.marketplace, { from: req.query.from, to: req.query.to })); }
+  catch (e) { console.error('[settlements/deal-fees]', e.message); res.status(500).json({ error: e.message }); }
 });
 
 app.get('/api/settlements/summary', async (req, res) => {
