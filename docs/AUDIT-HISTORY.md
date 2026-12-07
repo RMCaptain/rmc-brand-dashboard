@@ -27,4 +27,7 @@ Preset rows: 0.67–0.81 MB each, all rebuilt after lastSync.
 
 Amazon-side units vs Sellerboard (before repair): Nov 28 CA 269/400,
 Nov 30 US 15/21, Dec 2 CA 37/143, Dec 3 0/187, Dec 4 US 2/22, Dec 5 CA
-24/190 — repaired by serialized re-pulls + new self-heal.
+24/190. Root cause: shrink-guard array aliasing (every complete day write
+since Nov 30 wrote nothing), fixed in f7226b8. After re-pulls (05:43 UTC):
+Nov 28 400/400 · Nov 30 452/453 · Dec 2 143/143 · Dec 3 185/187 · Dec 4
+177/177 · Dec 5 188/190 CA; US exact on all six.
