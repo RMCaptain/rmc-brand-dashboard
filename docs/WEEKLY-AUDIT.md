@@ -34,7 +34,7 @@ Rules that apply to every audit:
   or day-before. Weekly digest and margin guard posted (or legitimately
   had nothing to post).
 
-## 2. Speed (compare to last week's numbers in the report history)
+## 2. Speed (compare to the latest block in docs/AUDIT-HISTORY.md; append this week's)
 Time cold and warm, like a browser (gzip): `/api/brands?preset=last30d`,
 `/api/preset-metrics`, `/api/metrics` for last month and for a 1-year
 custom range, brand page load, PPC page, one PDF export via the real UI
@@ -43,6 +43,11 @@ button (playwright click, real download). Baselines on Render Standard
 PDF ~22s cold. Flag anything >30% slower; fix if the cause is in code.
 
 ## 3. Data accuracy
+- Amazon-side days vs Sellerboard (units per marketplace, last 8 days):
+  the self-heal (`healAmazonDaysFromSellerboard`, after each feed ingest)
+  should keep every day within 15%. A day still short → `POST
+  /api/orders/repull?date=` (async; poll `/api/orders/repull/status`) and
+  read its `diagnostics` (Amazon list errors / truncation).
 - Reconciliation ledger (`/api/reconciliation?scope=account_7d` and
   per-brand): any status outside tolerance? Explain or fix.
 - Integrity check output (sync/integrityCheck) and margin-guard anomalies
