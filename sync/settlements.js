@@ -367,11 +367,21 @@ async function getDealFees(marketplace, { from, to } = {}) {
   const reports = await getReportsList(token, { reportTypes: SETTLEMENT_TYPE, mpId, pageSize: 40, region });
   const used = [];
   const rows = [];
+  const createdMax = new Date(Date.parse(scanTo + 'T00:00:00Z') + 10 * 864e5).toISOString().slice(0, 10);
   for (const rep of reports) {
-    const s = String(rep.dataStartTime || '').slice(0, 10), e = String(rep.dataEndTime || '').slice(0, 10);
-    if (!s || !e || e < from || s > scanTo) continue;
+    let s = String(rep.dataStartTime || '').slice(0, 10), e = String(rep.dataEndTime || '').slice(0, 10);
+    if (s && e) { if (e < from || s > scanTo) continue; }
+    else {
+      // No data window in the metadata (seen on fresh settlements): decide by
+      // creation date, then confirm from the file's own header.
+      const created = String(rep.createdTime || '').slice(0, 10);
+      if (!created || created < from || created > createdMax) continue;
+    }
     const doc = await loadReportRows(rep.reportId, token, { region });
-    if ((doc.rows[0]?.['currency'] || '').toUpperCase() !== currency) continue;   // other settlement group
+    const head = doc.rows[0] || {};
+    if ((head['currency'] || '').toUpperCase() !== currency) continue;   // other settlement group
+    s = settlementDate(head['settlement-start-date']) || s; e = settlementDate(head['settlement-end-date']) || e;
+    if (!s || !e || e < from || s > scanTo) continue;
     rows.push(...doc.rows);
     used.push({ reportId: rep.reportId, start: s, end: e });
     await sleep(500);
