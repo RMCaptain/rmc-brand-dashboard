@@ -172,7 +172,7 @@ const ADMIN_ONLY = [
   ['POST',   /^\/api\/brands\/[^/]+\/asins\/bulk-move$/],
   ['GET',    /^\/api\/admin\/mcp-url$/],
   ['POST',   /^\/api\/traffic\/refresh$/],
-  ['POST',   /^\/api\/orders\/repull$/],
+  ['POST',   /^\/api\/orders\/(repull|heal)$/],
   ['PUT',    /^\/api\/promo-credits\/[^/]+\/rule$/],   // negotiated brand terms
 ];
 app.use((req, res, next) => {
@@ -443,6 +443,15 @@ async function writeDailyMetrics(yesterdayBrands, date) {
     }
   }
   if (rows.length === 0) return;
+  // Immature report (no buy box anywhere, zero sessions — Amazon hasn't
+  // posted the day yet): write inventory only. Zeros here read as "0
+  // sessions / 0% CVR" until the day-2..4 traffic self-heal replaced them
+  // (Dec 5 2026). Omitted columns are left untouched by the upsert.
+  const immature = rows.every(r => r.buy_box_pct == null) && rows.reduce((t, r) => t + (Number(r.sessions) || 0) + (Number(r.page_views) || 0), 0) === 0;
+  if (immature) {
+    for (const r of rows) { delete r.sessions; delete r.page_views; delete r.buy_box_pct; }
+    console.log(`[DailyMetrics] ${date}: S&T traffic not posted yet — inventory only; traffic self-heal fills it`);
+  }
   const { error } = await supabase.from('daily_metrics').upsert(rows, { onConflict: 'asin,date' });
   if (error) console.warn('[DailyMetrics] Traffic write error:', error.message);
   else console.log(`[DailyMetrics] Wrote traffic for ${rows.length} rows on ${date} (units/revenue owned by Orders API)`);
@@ -3462,6 +3471,47 @@ async function persistBrandOrderCounts(date, orderContrib) {
 // truncation, units per marketplace — next to Sellerboard's units for the
 // same day. Added by the 2026-12-07 audit: Amazon-side days had been landing
 // partial since Dec 2 and the reason only existed in Render logs.
+// Self-heal (2026-12-07 audit): Sellerboard is the reference. After each
+// feed ingest, any of the last 8 completed days where the Amazon-side units
+// (daily_metrics, Orders API) sit below 85% of Sellerboard's — per
+// marketplace, Sellerboard >= 20 CA / 10 US units — is re-pulled (worst
+// first, max 3 per run). Dec 2/3/5 2026 had sat at 0-20% for days: nothing
+// re-pulled a day once its rolling day-1/2/7 passes were spent.
+async function healAmazonDaysFromSellerboard(tag = 'OrdersHeal') {
+  const CA = 'A2EUQ1WTGCTBG2', US = 'ATVPDKIKX0DER';
+  const today = pstDateStr();
+  const from = pstSubtractDays(today, 8), to = pstSubtractDays(today, 1);
+  const amz = {}, sbu = {};
+  for (let off = 0; ; off += 1000) {
+    const { data, error } = await supabase.from('daily_metrics').select('date,asin,units_ca,units_us')
+      .gte('date', from).lte('date', to).order('date').order('asin').range(off, off + 999);
+    if (error) throw new Error(`daily_metrics read: ${error.message}`);
+    for (const r of data || []) { const d = amz[r.date] || (amz[r.date] = { ca: 0, us: 0 }); d.ca += r.units_ca || 0; d.us += r.units_us || 0; }
+    if (!data || data.length < 1000) break;
+  }
+  for (let off = 0; ; off += 1000) {
+    const { data, error } = await supabase.from('sellerboard_daily').select('date,mp_id,sku,units')
+      .gte('date', from).lte('date', to).in('mp_id', [CA, US]).order('date').order('mp_id').order('sku').range(off, off + 999);
+    if (error) throw new Error(`sellerboard_daily read: ${error.message}`);
+    for (const r of data || []) { const d = sbu[r.date] || (sbu[r.date] = { ca: 0, us: 0 }); d[r.mp_id === CA ? 'ca' : 'us'] += r.units || 0; }
+    if (!data || data.length < 1000) break;
+  }
+  const short = [];
+  for (const [date, sb] of Object.entries(sbu)) {
+    const a = amz[date] || { ca: 0, us: 0 };
+    const gapCa = sb.ca >= 20 && a.ca < sb.ca * 0.85 ? 1 - a.ca / sb.ca : 0;
+    const gapUs = sb.us >= 10 && a.us < sb.us * 0.85 ? 1 - a.us / sb.us : 0;
+    if (gapCa || gapUs) short.push({ date, gap: Math.max(gapCa, gapUs), amazon: a, sellerboard: sb });
+  }
+  short.sort((x, y) => y.gap - x.gap);
+  if (!short.length) { console.log(`[${tag}] Amazon days ${from}..${to} all within 15% of Sellerboard`); return { healed: [], short: [] }; }
+  console.warn(`[${tag}] ${short.length} short day(s): ${short.map(s => `${s.date} CA ${s.amazon.ca}/${s.sellerboard.ca} US ${s.amazon.us}/${s.sellerboard.us}`).join('; ')} — re-pulling up to 3`);
+  const healed = [];
+  for (const s of short.slice(0, 3)) if (await reconcileDayFromOrders(s.date, tag)) healed.push(s.date);
+  if (healed.length) rebuildPresetSummariesFromDaily(`${tag}-PresetRebuild`).catch(e => console.warn(`[${tag}] preset rebuild after heal failed:`, e.message));
+  return { healed, short };
+}
+
 const orderRepullJobs = {};   // date → { state, startedAt, finishedAt, result | error }
 app.post('/api/orders/repull', (req, res) => {
   const date = String(req.query.date || '');
@@ -3471,7 +3521,7 @@ app.post('/api/orders/repull', (req, res) => {
   const job = orderRepullJobs[date] = { state: 'running', write, startedAt: new Date().toISOString() };
   // A full day pull takes 5-10 min (Orders API quota) — run it detached and
   // poll GET /api/orders/repull/status?date=.
-  (async () => {
+  serialOrderPull(async () => {
     const r = await ordersPoller.computeDayFromOrders(date);
     const sum = by => Object.values(by || {}).reduce((t, d) => ({ ca: t.ca + (d.unitsCa || 0), us: t.us + (d.unitsUs || 0) }), { ca: 0, us: 0 });
     const { data: sbRows } = await supabase.from('sellerboard_daily').select('mp_id,units').eq('date', date).limit(5000);
@@ -3484,16 +3534,36 @@ app.post('/api/orders/repull', (req, res) => {
       clearRangeCache();
     }
     return { date, orderCount: r.orderCount, units: sum(r.byAsin), sellerboardUnits: sbUnits, unrecoveredOrders: r.unrecoveredOrders, diagnostics: r.diagnostics, written };
-  })().then(result => Object.assign(job, { state: 'done', finishedAt: new Date().toISOString(), result }))
+  }).then(result => Object.assign(job, { state: 'done', finishedAt: new Date().toISOString(), result }))
     .catch(e => { console.error('[orders/repull]', e.message); Object.assign(job, { state: 'error', finishedAt: new Date().toISOString(), error: e.message }); });
   res.status(202).json({ started: true, date, write, poll: `/api/orders/repull/status?date=${date}` });
+});
+app.post('/api/orders/heal', (req, res) => {
+  healAmazonDaysFromSellerboard('OrdersHeal-manual')
+    .then(r => console.log('[OrdersHeal-manual] done', JSON.stringify(r.healed)))
+    .catch(e => console.warn('[OrdersHeal-manual] failed:', e.message));
+  res.status(202).json({ started: true, note: 'runs in the background; serialized with other day pulls' });
 });
 app.get('/api/orders/repull/status', (req, res) => {
   const date = String(req.query.date || '');
   res.json(date ? (orderRepullJobs[date] || { state: 'none' }) : orderRepullJobs);
 });
 
-async function reconcileDayFromOrders(pstDate, tag = 'Reconcile') {
+// Day re-pulls run ONE AT A TIME. Each is a full Orders pull (~15 min at
+// current volume) and the sync queues day-1, day-2 and day-7 while the
+// 15-min poller, the nightly finalize, cancel sweeps and the Sellerboard
+// self-heal all want the same small Orders quota. Overlapping pulls were the
+// prime suspect for the partial days found by the 2026-12-07 audit.
+let orderPullChain = Promise.resolve();
+function serialOrderPull(fn) {
+  const run = orderPullChain.then(fn);
+  orderPullChain = run.catch(() => {});
+  return run;
+}
+function reconcileDayFromOrders(pstDate, tag = 'Reconcile') {
+  return serialOrderPull(() => reconcileDayFromOrdersInner(pstDate, tag));
+}
+async function reconcileDayFromOrdersInner(pstDate, tag = 'Reconcile') {
   try {
     const { byAsin, byAsinEstimated, orderCount, orderContrib, estimateMeta, unrecoveredOrders } =
       await ordersPoller.computeDayFromOrders(pstDate);
@@ -8814,6 +8884,8 @@ function scheduleDailySync() {
     } catch (e) { console.warn(`[${tag}] SB title fill failed (non-fatal):`, e.message); }
     await recomputeOpenPromoDrafts(`${tag}-PromoCredits`);
     const recon = await reconcileSellerboard({ supabase, loadBrands, label: tag });
+    // Background: re-pull Amazon days that fell short of Sellerboard.
+    setImmediate(() => healAmazonDaysFromSellerboard(`${tag}-OrdersHeal`).catch(e => console.warn(`[${tag}] orders heal failed:`, e.message)));
     return { ingest, cogs, recon };
   };
   // Preset watchdog — keeps every period card a real, current rebuild.
