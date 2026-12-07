@@ -3336,7 +3336,8 @@ async function persistOrdersDayInner(date, byAsin, { allowClear = true, force = 
       return { written: 0, reason: `shrink guard: ${g.reason}` };
     }
     if (g.keptLower) console.warn(`[Orders] ${date}: incomplete pull — kept ${g.keptLower} existing ASIN rows that this pull under-counted`);
-    rows.length = 0; rows.push(...g.rows);
+    const guarded = g.rows.slice();   // copy BEFORE clearing: g.rows may alias rows (Nov 30–Dec 7 2026 bug)
+    rows.length = 0; rows.push(...guarded);
     if (rows.length === 0) return { written: 0, reason: 'guard kept every existing row (incomplete pull)' };
   }
 

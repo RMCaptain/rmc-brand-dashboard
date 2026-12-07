@@ -42,7 +42,11 @@ function guardDayWrite(existingRows, newRows, { incomplete = false, force = fals
   if (!force && existingUnits >= MIN_EXISTING_UNITS && newUnits < existingUnits * MAX_SHRINK) {
     return { ok: false, rows: [], reason: `day would shrink ${existingUnits} → ${newUnits} units (${Math.round((1 - newUnits / existingUnits) * 100)}% drop)`, existingUnits, newUnits, keptLower };
   }
-  return { ok: true, rows, existingUnits, newUnits, afterUnits, keptLower };
+  // Always a NEW array: the caller empties its own rows array and refills it
+  // from this one. Returning the input array itself (the complete-pull path)
+  // made that refill write NOTHING — every complete day write from Nov 30 to
+  // Dec 7 2026 was silently dropped (weekly audit 2026-12-07).
+  return { ok: true, rows: rows.slice(), existingUnits, newUnits, afterUnits, keptLower };
 }
 
 module.exports = { guardDayWrite, MAX_SHRINK, MIN_EXISTING_UNITS };

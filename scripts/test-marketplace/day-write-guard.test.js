@@ -27,3 +27,19 @@ assert.strictEqual(guardDayWrite([], day({ A: 300 })).ok, true);
 assert.strictEqual(guardDayWrite(ex, day({ A: 1 }), { force: true }).ok, true);
 
 console.log('day write guard: refuses partial-pull shrinks, allows cancellations/growth, protects ASINs on incomplete pulls OK');
+
+// Regression (2026-12-07): the complete-pull path returned the caller's own
+// array; persistOrdersDay cleared it and refilled from it, writing nothing.
+{
+  const { guardDayWrite: g2 } = require('../../sync/dayWriteGuard');
+  const newRows = [{ asin: 'A', units: 10 }, { asin: 'B', units: 5 }];
+  const res = g2([{ asin: 'A', units: 3 }], newRows, { incomplete: false });
+  assert.notStrictEqual(res.rows, newRows, 'guard must return a new array');
+  // Simulate the caller's clear-and-refill.
+  const guarded = res.rows.slice();
+  newRows.length = 0; newRows.push(...guarded);
+  assert.strictEqual(newRows.length, 2, 'complete pull still writes both rows after the caller refills');
+  const inc = g2([{ asin: 'A', units: 12 }], [{ asin: 'A', units: 10 }, { asin: 'B', units: 5 }], { incomplete: true });   // existing <20: no whole-day refusal
+  assert.deepStrictEqual(inc.rows.map(r => r.asin), ['B'], 'incomplete pull: A kept at its higher stored value, B written');
+  console.log('guard returns a fresh array: OK');
+}
