@@ -5971,25 +5971,43 @@ function buildSummaryPrompt(dataset) {
     facts.push(`Notable mover: ${mover.title || mover.asin} — ${moverGrowth >= 0 ? '+' : ''}${moverGrowth}% unit growth vs prior period (${mover.prev.units} → ${mover.units} units)`);
   }
 
-  // Inventory issues worth flagging
-  const lowStock = (dataset.products || []).filter(p => p.inventory?.onHand != null && p.inventory.onHand < 30 && p.units > 0);
-  if (lowStock.length) {
-    facts.push(``);
-    facts.push(`Inventory note: ${lowStock.length} active SKU${lowStock.length === 1 ? '' : 's'} currently below 30 units on hand (low/out): ${lowStock.slice(0, 3).map(p => (p.title || p.asin).slice(0, 40)).join('; ')}${lowStock.length > 3 ? '…' : ''}`);
-  }
+  // No inventory facts, by design (Mike, 2026-12-08): inventory is RMC's to
+  // manage and is never discussed with brands. The model gets no stock data
+  // and is told not to raise it; summaryMentionsInventory() is the backstop.
 
-  return `You are writing the executive summary section of a monthly Amazon performance report. The report is sent by Rocky Mountain Co. (RMC) — an Amazon accelerator that buys inventory wholesale and resells on Amazon — to a brand they manage.
+  return `You are writing the executive summary section of a monthly Amazon performance report. The report is sent by Rocky Mountain Co. (RMC) — the Amazon partner that runs the brand's Amazon channel — to the brand.
 
 VOICE: Professional, technical, approachable. Mike Sieben's voice: direct, concise, NO hype, NO corporate fluff, NO emojis, NO marketing language like "exciting" / "amazing" / "incredible". Give context and drivers, not just numbers. Trust the reader knows e-commerce. Write like a smart analyst briefing a peer.
 
-STRUCTURE: 2-3 short paragraphs. NO headings. NO bullet lists. NO "Here is the summary:" preamble. Just the paragraphs. The first paragraph leads with the headline numbers and what drove them. The second covers product-level callouts (top product, emerging mover, inventory issues). The third covers advertising performance and a brief forward outlook (one sentence — what's the next signal to watch).
+STRUCTURE: 2-3 short paragraphs. NO headings. NO bullet lists. NO "Here is the summary:" preamble. Just the paragraphs. The first paragraph leads with the headline numbers and what drove them. The second covers product-level callouts (top product, emerging mover). The third covers advertising performance and a brief forward outlook (one sentence — what's the next signal to watch).
 
 DO NOT speculate about events you don't know about (Prime Day dates, holiday calendars, etc). Stick to the data provided.
+
+NEVER mention inventory in any form: stock levels, units on hand, low stock, stockouts, out-of-stock, restocking, replenishment, inventory planning, supply, availability constraints or inventory runway. RMC manages inventory internally and does not discuss it with brands. Do not attribute any change in sales, sessions or Buy Box to inventory or availability.
 
 DATA:
 ${facts.join('\n')}
 
 Write the summary now.`;
+}
+
+// Backstop for the no-inventory rule: a generated summary that still raises
+// inventory is regenerated once with a reminder; if it still does, the
+// offending sentences are dropped. Product names are excluded from the test
+// (a title can legitimately contain words like "stock").
+const INVENTORY_RE = /\binventor(y|ies)\b|stock-?outs?|out[- ]of[- ]stock|low[- ]stock|in[- ]stock|\brestock|units on hand|\breplenish|sold out|sell(ing)? out|stock levels?|supply chain|\bsupply\b|availability/i;
+function summaryMentionsInventory(text) { return INVENTORY_RE.test(String(text || '')); }
+function stripInventorySentences(text) {
+  return String(text || '').split(/\n{2,}/).map(par => par.split(/(?<=[.!?])\s+/).filter(sen => !INVENTORY_RE.test(sen)).join(' ')).filter(p => p.trim()).join('\n\n');
+}
+async function generateSummaryNoInventory(prompt) {
+  let text = await callClaudeForSummary(prompt);
+  if (!summaryMentionsInventory(text)) return text;
+  console.warn('[Summary] draft mentioned inventory — regenerating once');
+  text = await callClaudeForSummary(prompt + '\n\nREMINDER: your previous draft mentioned inventory or stock. Rewrite without ANY reference to inventory, stock, supply or availability.');
+  if (!summaryMentionsInventory(text)) return text;
+  console.warn('[Summary] second draft still mentioned inventory — dropping those sentences');
+  return stripInventorySentences(text);
 }
 
 async function callClaudeForSummary(prompt) {
@@ -6076,7 +6094,7 @@ app.post('/api/brand-report-summary/:brandId', async (req, res) => {
     // the cache. For inspecting what the model will see (voice tuning, and
     // catching gaps like the 2026-10-08 missing-UK one).
     if (req.query.dry === '1') return res.json({ brand_id: brandId, period_from: from, period_to: to, dry: true, prompt });
-    const text   = await callClaudeForSummary(prompt);
+    const text   = await generateSummaryNoInventory(prompt);
     const now    = new Date().toISOString();
 
     await trySaveSummary({
