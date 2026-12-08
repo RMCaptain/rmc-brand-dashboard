@@ -720,6 +720,11 @@ let layout = {
   pinned: ['executive_summary', 'per_asin_detail'],
   saving: false,
   dragKey: null,
+  data: null,        // the dataset on screen — toggles re-render from it, no refetch
+  pending: false,    // a change arrived while a save was in flight
+  version: 0,        // bumps on every local edit; the server reset skips while edits are unsaved
+  savedVersion: 0,
+  timer: null,
 };
 
 function isPinned(key) { return layout.pinned.includes(key); }
@@ -739,6 +744,10 @@ function initLayoutPanel(d) {
   if (PRINT_MODE || currentSavedId) { panel.style.display = 'none'; return; }
   panel.style.display = '';
 
+  layout.data = d;
+  // Unsaved local edits win over the payload's (older) config — a report
+  // re-render must not undo clicks that are still on their way to the server.
+  if (layout.brandId === d.brand.id && layout.version !== layout.savedVersion) { renderLayoutPanel(); return; }
   const cfg = d.config || {};
   layout.brandId = d.brand.id;
   layout.hidden  = new Set(cfg.hidden_sections || []);
@@ -797,6 +806,7 @@ function renderLayoutPanel() {
     cb.addEventListener('change', () => {
       const key = cb.dataset.toggle;
       if (cb.checked) layout.hidden.delete(key); else layout.hidden.add(key);
+      applyLayoutLocally();
       persistLayout();
     });
   });
@@ -872,6 +882,7 @@ function reorderSection(fromKey, toKey) {
   order.splice(ti, 0, fromKey);
   layout.order = order;
   renderLayoutPanel();
+  applyLayoutLocally();
   persistLayout();
 }
 
@@ -887,15 +898,71 @@ function moveSection(key, dir) {
   [order[i], order[j]] = [order[j], order[i]];
   layout.order = order;
   renderLayoutPanel();
+  applyLayoutLocally();
   persistLayout();
 }
 
-// Persist, then re-render from the server's response so what's on screen is
-// what's actually stored — not an optimistic guess that might diverge.
-async function persistLayout() {
-  if (!layout.brandId || layout.saving) return;
-  layout.saving = true;
+// Apply the panel's layout to the report already on screen: hide, add and
+// reorder sections in place from the dataset in memory. Every click used to
+// save and then re-run render() — spinner, full dataset refetch (~20s on a
+// big brand), panel reset from the server — and clicks made meanwhile were
+// dropped by the saving guard (Mike, 2026-12-08: "glitches out and doesn't
+// accept changes").
+function applyLayoutLocally() {
+  const d = layout.data;
+  const sectionsEl = $('sections');
+  if (!d || !sectionsEl) return;
+  const enabled = [layout.pinned[0], ...layout.order.filter(k => !layout.hidden.has(k)), layout.pinned[1]]
+    .filter(k => k && SECTION_RENDERERS[k]);
+  const existing = {};
+  sectionsEl.querySelectorAll(':scope > .rpt-section').forEach(el => { existing[el.dataset.section] = el; });
+  const created = [];
+  for (const key of enabled) {
+    let el = existing[key];
+    if (!el) {
+      const pinned = layout.pinned.includes(key);
+      const tmp = document.createElement('div');
+      tmp.innerHTML = `<div class="rpt-section${pinned ? '' : ' rpt-section-draggable'}" data-section="${key}"${pinned ? '' : ' draggable="true"'}>
+          <div class="rpt-section-title">
+            ${pinned ? '' : '<span class="rpt-grip" title="Drag to reorder">⠿</span>'}
+            ${escapeHtml(SECTION_TITLES[key] || key)}
+          </div>
+          ${SECTION_RENDERERS[key](d)}
+        </div>`;
+      el = tmp.firstElementChild;
+      created.push(key);
+    }
+    sectionsEl.appendChild(el);   // appending an existing node moves it — charts keep their canvas
+    delete existing[key];
+  }
+  for (const el of Object.values(existing)) el.remove();   // turned off
+  if (created.length) {
+    // Wire drag only on the new sections (existing ones are already wired).
+    sectionsEl.querySelectorAll(':scope > .rpt-section-draggable').forEach(el => {
+      if (created.includes(el.dataset.section)) wireSectionDrag({ querySelectorAll: () => [el] });
+    });
+    if (created.includes('sales_trend')) buildChart(d.dailySeries, d.dailySeriesPrev);
+    if (created.includes('ytd_chart'))   buildYtdChart(d.ytdSeries, d.ytdSeriesPrev);
+    if (created.includes('ad_trend'))    buildAdTrendChart(d.dailySeries);
+    if (created.includes('revenue_share_pie')) buildRevenuePieChart(d);
+  }
+}
+
+// Persist in the background. Debounced (a burst of clicks = one save) and
+// queued: a change that lands while a save is in flight is saved right after
+// it — never dropped. The report on screen is already up to date
+// (applyLayoutLocally), so there is no re-render.
+function persistLayout() {
+  layout.version++;
+  clearTimeout(layout.timer);
+  layout.timer = setTimeout(flushLayout, 400);
   setLayoutStatus('Saving…');
+}
+async function flushLayout() {
+  if (!layout.brandId) return;
+  if (layout.saving) { layout.pending = true; return; }
+  layout.saving = true;
+  const version = layout.version;
   try {
     const res = await fetch(`/api/brand-report-config/${encodeURIComponent(layout.brandId)}`, {
       method: 'PUT',
@@ -906,15 +973,21 @@ async function persistLayout() {
         section_order:   layout.order,
       }),
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    setLayoutStatus('Saved');
-    setTimeout(() => setLayoutStatus(''), 1500);
-    layout.saving = false;
-    await render();   // re-render the report against the stored layout
+    layout.savedVersion = version;
+    if (layout.data?.config) {   // keep the in-memory config in step for later renders
+      layout.data.config.hidden_sections = [...layout.hidden];
+      layout.data.config.section_order = [...layout.order];
+    }
+    if (layout.version === version) { setLayoutStatus('Saved'); setTimeout(() => { if (layout.version === layout.savedVersion) setLayoutStatus(''); }, 1500); }
   } catch (err) {
+    setLayoutStatus('Not saved — ' + err.message + ' (click to retry)', true);
+    const el = document.getElementById('spStatus');
+    if (el) el.onclick = () => { el.onclick = null; persistLayout(); };
+  } finally {
     layout.saving = false;
-    setLayoutStatus('Not saved — ' + err.message, true);
+    if (layout.pending || layout.version !== layout.savedVersion && layout.version !== version) { layout.pending = false; flushLayout(); }
   }
 }
 
