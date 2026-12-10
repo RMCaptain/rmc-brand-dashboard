@@ -10,9 +10,7 @@
  *   claim  = brand, name, claim currency (the invoice currency, usually CAD),
  *            one or more event periods [{label, start, end}],
  *            lines per marketplace [{mp CA|US|UK, period (1-based, or null =
- *            every period), discount owed, deal fees, fx}], status, plus
- *            other_amount: the non-Amazon part of the claim (Walmart...),
- *            in the total and the deduction match, never in margin.
+ *            every period), discount owed, deal fees, fx}], status.
  *   fx     = claim-currency units per 1 unit of the marketplace currency
  *            (e.g. GBP→CAD 1.8474 from the claim doc). Omitted: 1 when the
  *            currencies match, else the stored daily rate on the period start.
@@ -24,7 +22,7 @@
  * carries deal fees), so they net to zero and the discount is the margin
  * lift. Counted once claimed (Mike: "count once it's been claimed"); a draft
  * is not in margin. Deducted with a different amount → the credit rescales to
- * what the brand actually deducted (vs the full claim, other channels incl.); the fee cost is Amazon's charge and stays.
+ * what the brand actually deducted; the fee cost is Amazon's charge and stays.
  * Walmart and other non-Amazon channels are tracked outside the app.
  */
 
@@ -92,7 +90,7 @@ function claimFields(b, { creating = false } = {}) {
     f.lines = b.lines.map((l, i) => {
       const mp = String(l?.mp || l?.marketplace || '').toUpperCase().trim();
       if (!CODES.includes(mp)) {
-        throw badRequest(`line ${i + 1}: marketplace must be CA, US or UK` + (/WAL/i.test(mp) ? ' (put Walmart in otherAmount: in the claim total, never in Amazon margin)' : ''));
+        throw badRequest(`line ${i + 1}: marketplace must be CA, US or UK` + (/WAL/i.test(mp) ? ' (Walmart is tracked outside the app; leave it out)' : ''));
       }
       const discount = num(l.discount), fees = num(l.fees);
       if (discount < 0 || fees < 0) throw badRequest(`line ${i + 1}: discount and fees must be 0 or more`);
@@ -115,11 +113,6 @@ function claimFields(b, { creating = false } = {}) {
     if (b.actualAmount === null || b.actualAmount === '') f.actual_amount = null;
     else { const v = Number(b.actualAmount); if (!(v >= 0)) throw badRequest('actualAmount must be 0 or more'); f.actual_amount = r2(v); }
   }
-  if (b.otherAmount !== undefined) {
-    if (b.otherAmount === null || b.otherAmount === '') f.other_amount = 0;
-    else { const v = Number(b.otherAmount); if (!(v >= 0)) throw badRequest('otherAmount must be 0 or more'); f.other_amount = r2(v); }
-  }
-  if (b.otherNote !== undefined) f.other_note = String(b.otherNote || '').trim().slice(0, 200) || null;
   if (b.invoiceRef !== undefined) f.invoice_ref = String(b.invoiceRef || '').trim().slice(0, 80) || null;
   if (b.notes !== undefined) f.notes = String(b.notes || '').slice(0, 4000) || null;
   if (b.link !== undefined) {
@@ -140,9 +133,6 @@ function validateClaim(c) {
 }
 
 const claimTotal = lines => r2((lines || []).reduce((s, l) => s + num(l.discount) + num(l.fees), 0));
-// The whole claim as the brand sees it: Amazon lines + other channels
-// (Walmart...), which are part of the total and the deduction but never margin.
-const fullTotal = c => r2(claimTotal(c.lines) + num(c.other_amount));
 
 function lineDates(claim, line) {
   const ps = line.period != null ? [claim.periods[line.period - 1]].filter(Boolean) : (claim.periods || []);
@@ -160,8 +150,7 @@ function lineDates(claim, line) {
  * @returns { daily: [{date, asin, mpId, currency, amount, feeCost}], lines: [...per-line summary] }
  */
 function allocateClaim(claim, { salesByMp = {}, asins = [], rateFor = null } = {}) {
-  const amazonTotal = claimTotal(claim.lines);
-  const total = fullTotal(claim);
+  const total = claimTotal(claim.lines);
   const deducted = claim.status === 'deducted' && claim.actual_amount != null && claim.actual_amount !== '';
   const factor = deducted ? (total > 0 ? num(claim.actual_amount) / total : 0) : 1;
   const counted = claim.status === 'claimed' || claim.status === 'deducted';
@@ -213,7 +202,7 @@ function allocateClaim(claim, { salesByMp = {}, asins = [], rateFor = null } = {
   const daily = counted
     ? [...merged.values()].map(m => ({ ...m, amount: r2(m.amount), feeCost: r2(m.feeCost) })).filter(m => m.amount || m.feeCost)
     : [];
-  return { total, amazonTotal, counted, factor: r2(factor * 1e4) / 1e4, daily, lines: summary };
+  return { total, counted, factor: r2(factor * 1e4) / 1e4, daily, lines: summary };
 }
 
 // ── Data access ──────────────────────────────────────────────────────────────
@@ -315,4 +304,4 @@ async function loadCreditsForRange(supabase, from, to) {
   }
 }
 
-module.exports = { claimFields, validateClaim, claimTotal, fullTotal, allocateClaim, loadSales, recomputeClaim, loadCreditsForRange, centsExact, addDays, CODES };
+module.exports = { claimFields, validateClaim, claimTotal, allocateClaim, loadSales, recomputeClaim, loadCreditsForRange, centsExact, addDays, CODES };

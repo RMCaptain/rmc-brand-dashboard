@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS promo_claims (
   currency      text NOT NULL DEFAULT 'CAD',     -- the claim / invoice currency
   periods       jsonb NOT NULL DEFAULT '[]'::jsonb,  -- [{label, start, end}]
   lines         jsonb NOT NULL DEFAULT '[]'::jsonb,  -- [{mp, period, discount, fees, fx}]
-  total         numeric NOT NULL DEFAULT 0,      -- discount + fees + other_amount, claim currency
+  total         numeric NOT NULL DEFAULT 0,      -- discount + fees, claim currency
   status        text NOT NULL DEFAULT 'claimed' CHECK (status IN ('draft', 'claimed', 'deducted')),
   actual_amount numeric,                         -- what the brand actually deducted, claim currency
   invoice_ref   text,
@@ -26,10 +26,6 @@ CREATE TABLE IF NOT EXISTS promo_claims (
   created_at    timestamptz NOT NULL DEFAULT now(),
   updated_at    timestamptz NOT NULL DEFAULT now()
 );
--- Non-Amazon part of the claim (Walmart...): in the total and the deduction
--- match, never in margin (Mike, 2026-12-10).
-ALTER TABLE promo_claims ADD COLUMN IF NOT EXISTS other_amount numeric NOT NULL DEFAULT 0;
-ALTER TABLE promo_claims ADD COLUMN IF NOT EXISTS other_note   text;
 CREATE INDEX IF NOT EXISTS promo_claims_brand_idx ON promo_claims (brand_id);
 
 CREATE TABLE IF NOT EXISTS promo_claim_daily (

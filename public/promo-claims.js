@@ -64,14 +64,13 @@
         periods: (claim.periods || []).map(p => ({ ...p })),
         lines: (claim.lines || []).map(l => ({ mp: l.mp, period: l.period ?? '', discount: l.discount, fees: l.fees, fx: l.fx ?? '' })),
         notes: claim.notes || '', link: claim.link || '',
-        otherAmount: Number(claim.other_amount) ? claim.other_amount : '', otherNote: claim.other_note || '',
       };
     }
     return {
       id: null, brandId: state.mode === 'brand' ? state.brandId : (state.filter.brand || ''), name: '', currency: 'CAD', status: 'claimed',
       periods: [{ label: 'Event 1', start: '', end: '' }],
       lines: [{ mp: 'CA', period: '', discount: '', fees: '', fx: '' }],
-      notes: '', link: '', otherAmount: '', otherNote: '',
+      notes: '', link: '',
     };
   }
 
@@ -81,7 +80,6 @@
     if (q('#pcf-brand')) f.brandId = q('#pcf-brand').value;
     f.name = q('#pcf-name').value; f.currency = q('#pcf-cur').value; f.status = q('#pcf-status').value;
     f.notes = q('#pcf-notes').value; f.link = q('#pcf-link').value;
-    f.otherAmount = q('#pcf-oa').value; f.otherNote = q('#pcf-on').value;
     f.periods = f.periods.map((p, i) => ({ label: q(`#pcf-pl-${i}`).value, start: q(`#pcf-ps-${i}`).value, end: q(`#pcf-pe-${i}`).value }));
     f.lines = f.lines.map((l, i) => ({ mp: q(`#pcf-lm-${i}`).value, period: q(`#pcf-lp-${i}`).value, discount: q(`#pcf-ld-${i}`).value, fees: q(`#pcf-lf-${i}`).value, fx: q(`#pcf-lx-${i}`).value }));
   }
@@ -90,7 +88,6 @@
     const f = state.form;
     return {
       brandId: f.brandId, name: f.name, currency: f.currency, status: f.status, notes: f.notes, link: f.link,
-      otherAmount: f.otherAmount === '' ? 0 : Number(f.otherAmount), otherNote: f.otherNote,
       periods: f.periods.map(p => ({ label: p.label, start: p.start, end: p.end || p.start })),
       lines: f.lines.filter(l => Number(l.discount) || Number(l.fees)).map(l => ({
         mp: l.mp, period: l.period === '' ? null : Number(l.period), discount: Number(l.discount) || 0, fees: Number(l.fees) || 0,
@@ -101,7 +98,7 @@
 
   function renderForm() {
     const f = state.form;
-    const total = f.lines.reduce((s, l) => s + (Number(l.discount) || 0) + (Number(l.fees) || 0), 0) + (Number(f.otherAmount) || 0);
+    const total = f.lines.reduce((s, l) => s + (Number(l.discount) || 0) + (Number(l.fees) || 0), 0);
     const brandSel = state.mode === 'brand' ? '' : `<div>${lbl('Brand')}<select id="pcf-brand" class="rmc-input" style="min-width:180px"><option value="">Pick a brand…</option>${state.brands.map(b => `<option value="${esc(b.id)}" ${b.id === f.brandId ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></div>`;
     const periodOpts = sel => `<option value="" ${sel === '' || sel == null ? 'selected' : ''}>All periods</option>` + f.periods.map((p, i) => `<option value="${i + 1}" ${String(sel) === String(i + 1) ? 'selected' : ''}>${esc(p.label || 'Event ' + (i + 1))}</option>`).join('');
     return `
@@ -122,7 +119,7 @@
             ${f.periods.length > 1 ? `<button class="btn-ghost text-xs" data-act="rm-period" data-i="${i}">Remove</button>` : ''}
           </div>`).join('')}
         <button class="btn-ghost text-xs mb-4" data-act="add-period">+ Add period</button>
-        <div class="text-xs font-semibold mb-2" style="color:var(--text-2)">Amazon amounts per marketplace (in ${esc(f.currency)})</div>
+        <div class="text-xs font-semibold mb-2" style="color:var(--text-2)">Amounts per marketplace (in ${esc(f.currency)}) <span style="color:var(--text-3);font-weight:400">— Amazon only; Walmart is tracked outside the app</span></div>
         ${f.lines.map((l, i) => `
           <div class="flex items-end gap-3 flex-wrap mb-2">
             <div>${i === 0 ? lbl('Marketplace') : ''}<select id="pcf-lm-${i}" class="rmc-input">${MPS.map(m => `<option ${m === l.mp ? 'selected' : ''}>${m}</option>`).join('')}</select></div>
@@ -133,11 +130,6 @@
             ${f.lines.length > 1 ? `<button class="btn-ghost text-xs" data-act="rm-line" data-i="${i}">Remove</button>` : ''}
           </div>`).join('')}
         <button class="btn-ghost text-xs mb-4" data-act="add-line">+ Add marketplace line</button>
-        <div class="flex items-end gap-3 flex-wrap mb-4">
-          <div>${lbl(`Other channels, e.g. Walmart (${esc(f.currency)})`)}<input id="pcf-oa" type="number" step="0.01" min="0" class="rmc-input" style="width:150px" value="${esc(f.otherAmount)}"></div>
-          <div>${lbl('Which')}<input id="pcf-on" class="rmc-input" style="width:160px" placeholder="Walmart" value="${esc(f.otherNote)}"></div>
-          <span class="text-xs pb-2" style="color:var(--text-3)">In the claim total and the deduction, never in Amazon margin</span>
-        </div>
         <div class="flex items-end gap-3 flex-wrap mb-4">
           <div style="flex:1;min-width:240px">${lbl('Notes')}<input id="pcf-notes" class="rmc-input w-full" placeholder="Method, fee formula, anything excluded" value="${esc(f.notes)}"></div>
           <div style="flex:1;min-width:240px">${lbl('Link to claim document (optional)')}<input id="pcf-link" class="rmc-input w-full" placeholder="https://…" value="${esc(f.link)}"></div>
@@ -174,7 +166,7 @@
           <div class="text-xs mb-2" style="color:var(--text-3)">${(c.periods || []).map(p => `${esc(p.label)}: ${range(p)}, ${fmtYear(p.start)}`).join(' · ')}</div>
           <div class="overflow-x-auto"><table class="rmc-table text-xs mb-3">
             <thead><tr><th>MP</th><th>Period</th><th class="text-right">Discount owed</th><th class="text-right">Deal fees</th><th class="text-right">Line total</th><th class="text-right">FX</th><th class="text-right">Native</th><th>In margin</th></tr></thead>
-            <tbody>${lines}${Number(c.other_amount) ? `<tr><td colspan="4">${esc(c.other_note || 'Other channels')}</td><td class="text-right">${money(c.other_amount, c.currency)}</td><td></td><td></td><td style="color:var(--text-3)">not in margin</td></tr>` : ''}</tbody>
+            <tbody>${lines}</tbody>
           </table></div>
           ${c.notes ? `<div class="text-xs mb-2" style="color:var(--text-2);white-space:pre-wrap">${esc(c.notes)}</div>` : ''}
           ${c.link ? `<div class="text-xs mb-2"><a href="${esc(c.link)}" target="_blank" rel="noopener" style="color:var(--brand)">Claim document ↗</a></div>` : ''}
