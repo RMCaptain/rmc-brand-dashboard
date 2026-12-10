@@ -174,7 +174,7 @@
           <div class="text-xs mb-3" style="color:var(--text-3)">Logged by ${esc(c.created_by || '—')}${c.updated_by && c.updated_by !== c.created_by ? ' · last edit ' + esc(c.updated_by) : ''}</div>
           ${deducting ? `
             <div class="flex items-end gap-3 flex-wrap mb-3">
-              <div>${lbl(`Amount deducted (${esc(c.currency)})`)}<input id="pcd-amt" type="number" step="0.01" min="0" class="rmc-input" style="width:140px" value="${esc(c.actual_amount ?? c.total)}"></div>
+              <div>${lbl(`Amazon share deducted (${esc(c.currency)}, excl. Walmart)`)}<input id="pcd-amt" type="number" step="0.01" min="0" class="rmc-input" style="width:140px" value="${esc(c.actual_amount ?? c.total)}"></div>
               <div>${lbl('Invoice #')}<input id="pcd-inv" class="rmc-input" style="width:140px" value="${esc(c.invoice_ref || '')}"></div>
               <button class="btn-primary text-xs" data-act="deduct-save" data-id="${c.id}">Mark deducted</button>
               <button class="btn-ghost text-xs" data-act="deduct-cancel">Cancel</button>
