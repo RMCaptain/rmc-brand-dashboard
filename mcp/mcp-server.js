@@ -6,8 +6,8 @@
 //
 // Auth model: the endpoint is mounted BEFORE basicAuth and the secret URL path
 // is the credential (claude.ai custom connectors can't send Basic Auth or
-// custom headers). Read-only tools, plus (2026-12-07) promo-credit writes:
-// create/update promo events and brand terms — nothing else is writable. Override the path secret with the
+// custom headers). Read-only tools, plus (2026-12-10) promo-claim writes:
+// log/update brand promo claims — nothing else is writable. Override the path secret with the
 // MCP_TOKEN env var on Render; the committed fallback keeps the private-repo
 // deploy simple.
 //
@@ -40,14 +40,6 @@ function localApi(pathname, { method = 'GET', body } = {}) {
     if (!res.ok) throw new Error(`${pathname} → HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
     return res.json();
   });
-}
-
-// Promo event as returned to chat: everything but the bulky raw lines are
-// kept; lines are trimmed to the fields a person reads.
-function slimEvent(ev) {
-  if (!ev) return ev;
-  const lines = (ev.lines || []).map(l => ({ asin: l.asin, title: l.title, units: l.units, sales: l.sales, normalPrice: l.basePrice, normalPriceSource: l.baseSource, eventPrice: l.eventPrice, discount: l.discount, promo: l.promo, coveragePct: l.pct, dealFees: l.feeCost, credit: l.credit, excluded: l.excluded }));
-  return { ...ev, lines };
 }
 
 const qs = params => {
@@ -215,18 +207,17 @@ const TOOLS = [
   },
   // ── FBA fee audit (Mike, 2026-11-27): settlements + fee preview, CA|US|UK (UK added 2026-12-04) ──
 
-  // ── Promo credits (Mike, 2026-12-07): the chat is the front door ─────────
-  // Paste Seller Central deal screenshots into the chat; Claude reads them,
-  // pulls the real deal fees from settlements, and logs one event per brand
-  // per marketplace here. The app owns the record: credit + deal fees land in
-  // margin on the event days, the Promos page tracks claimed / deducted.
+  // ── Promo claims (Mike, 2026-12-10): the chat builds the claim, the app records it ──
+  // The reconciliation the brand receives is built in a Claude chat; log its
+  // totals here (per marketplace: discount owed + deal fees, over the event
+  // periods) and, once claimed, they land in margin on the event days.
   {
-    name: 'get_promo_events',
-    description: 'Brand promo credit events (brand-funded event discounts + Amazon deal fees, claimed back from the brand as a deduction on the next invoice). Without brandId: every brand\'s events + terms. Each event: id, brand_id, mp_id, currency, name, dates, scope + asins, discount_pct, asin_pct, base_overrides (normal price per ASIN), fee fields, status (draft|claimed|deducted), draft_total (the claim), actual_amount, invoice_ref, the three confirmations (dates_/pct_/fees_confirmed_at), totals (discount, coveredDiscount, feeCost, coveredFees, netEffect) and lines (per ASIN: units, sales, basePrice, eventPrice, discount, credit).',
+    name: 'get_promo_claims',
+    description: 'Logged brand promo claims (brand-funded event discounts + Amazon deal fees, claimed back from the brand as a deduction on the next invoice). Each claim: id, brand_id, name, currency (claim/invoice currency), periods [{label,start,end}], lines [{mp, period, discount, fees, fx}], total, status (draft = not sent, NOT in margin | claimed = sent, in margin | deducted = brand deducted actual_amount on invoice_ref), notes, link, allocation (how each line was spread: native currency amounts, fx used, days, ASINs). Optional brandId filter.',
     inputSchema: { type: 'object', properties: { brandId: { type: 'string', description: 'Brand id from list_brands (optional)' } }, additionalProperties: false },
     handler: async args => {
-      const data = await localApi('/api/promo-credits' + (args.brandId ? '/' + encodeURIComponent(args.brandId) : ''));
-      return data;
+      const data = await localApi('/api/promo-claims' + qs({ brand: args.brandId }));
+      return { claims: data.claims, url: 'https://app.rockymountainco.ca/promos.html' };
     },
   },
   {
@@ -244,84 +235,71 @@ const TOOLS = [
     handler: args => localApi('/api/settlements/deal-fees' + qs({ marketplace: args.marketplace, from: args.from, to: args.to })),
   },
   {
-    name: 'create_promo_event',
-    description: 'Log ONE brand-funded promo event for one brand on one marketplace and draft its claim. Workflow from deal screenshots: (1) read each deal: ASINs, deal price, the reference/was price it discounts FROM, start/end, deal ID if shown; (2) list_brands → map ASINs to brands; (3) get_deal_fees for the event dates → each deal\'s real fees; (4) call this once per brand+marketplace with scope "asins", the deal ASINs, normalPrices = the reference price per ASIN, eventFees = that brand\'s deals\' total fees (Amazon\'s actual charges), and the coverage % from the brand\'s terms (get_promo_events) unless the user says otherwise; (5) show the user the returned claim (totals + per-ASIN lines) and ask them to confirm dates, coverage % and fee coverage with the brand — only then set the confirmations via update_promo_event. Never invent prices, fees or percentages: missing → ask. The draft re-computes from real sales: discount = (normal price − realized event price) × units, + promotions, × coverage %, + covered fees.',
+    name: 'log_promo_claim',
+    description: 'Record a finished brand promo claim (the reconciliation already built in this chat) so it lands in RMC margin. One call per brand claim. periods = the event date ranges (PST days). lines = one per Amazon marketplace (CA, US, UK) — or one per marketplace per period when the claim splits by event — with discount (the discount the brand owes) and fees (the deal/coupon fees the brand reimburses), both in the claim currency (default CAD). fx = claim-currency per 1 unit of the marketplace currency when they differ (e.g. UK in a CAD claim: the GBP→CAD rate the claim used); omitted = the stored daily rate. Walmart and other non-Amazon channels are NOT logged here (tracked elsewhere) — leave them out. status defaults to claimed (= sent to the brand, counted in margin); use draft only if the claim has not been sent. Never invent amounts: use the claim\'s own totals. Show the user the returned total and allocation.',
     inputSchema: {
       type: 'object',
       properties: {
-        brandId: { type: 'string' },
-        marketplace: { type: 'string', enum: ['CA', 'US', 'UK'] },
-        name: { type: 'string', description: 'e.g. "Black Friday / Cyber Monday 2026"' },
-        start: { type: 'string', description: 'YYYY-MM-DD, first deal day (PST)' },
-        end: { type: 'string', description: 'YYYY-MM-DD, last deal day (PST)' },
-        scope: { type: 'string', enum: ['asins', 'catalog'], description: '"asins" (the deal ASINs — use this for deals) or "catalog"' },
-        asins: { type: 'array', items: { type: 'string' } },
-        normalPrices: { type: 'object', additionalProperties: { type: 'number' }, description: 'ASIN → the price the deal discounts FROM (reference / was price), marketplace currency' },
-        discountPct: { type: 'number', description: '% of the discount the brand covers (0-100); default = brand terms' },
-        asinPct: { type: 'object', additionalProperties: { type: 'number' }, description: 'Per-ASIN coverage % overrides' },
-        eventFees: { type: 'number', description: 'Total actual deal fees for this brand\'s deals (from get_deal_fees), marketplace currency' },
-        feesCovered: { type: 'boolean', description: 'Brand covers the deal fees (default = brand terms)' },
-        feePct: { type: 'number', description: 'Only if NOT using actual fees: % of deal sales' },
-        feeDaily: { type: 'number', description: 'Only if NOT using actual fees: base fee per day' },
-        cap: { type: 'number', description: 'Optional max credit' },
-        baselineFrom: { type: 'string', description: 'Optional normal-price window start (used only for ASINs without normalPrices)' },
-        baselineTo: { type: 'string' },
-        notes: { type: 'string', description: 'Source, e.g. "From Seller Central deal screenshots; deal IDs …"' },
+        brandId: { type: 'string', description: 'Brand id from list_brands' },
+        name: { type: 'string', description: 'e.g. "BFCM 2026"' },
+        currency: { type: 'string', enum: ['CAD', 'USD', 'GBP'], description: 'Claim / invoice currency (default CAD)' },
+        periods: {
+          type: 'array', minItems: 1,
+          items: { type: 'object', properties: { label: { type: 'string' }, start: { type: 'string', description: 'YYYY-MM-DD' }, end: { type: 'string', description: 'YYYY-MM-DD' } }, required: ['start', 'end'], additionalProperties: false },
+        },
+        lines: {
+          type: 'array', minItems: 1,
+          items: {
+            type: 'object',
+            properties: {
+              mp: { type: 'string', enum: ['CA', 'US', 'UK'] },
+              period: { type: 'number', description: 'Period number (1-based) this line belongs to; omit = spread over every period' },
+              discount: { type: 'number', description: 'Discount owed, claim currency' },
+              fees: { type: 'number', description: 'Deal / coupon fees reimbursed, claim currency' },
+              fx: { type: 'number', description: 'Claim-currency per 1 marketplace-currency unit (only when they differ)' },
+            },
+            required: ['mp'], additionalProperties: false,
+          },
+        },
+        status: { type: 'string', enum: ['claimed', 'draft', 'deducted'] },
+        actualAmount: { type: 'number', description: 'Only with status deducted: amount the brand actually deducted, claim currency' },
+        invoiceRef: { type: 'string' },
+        notes: { type: 'string', description: 'Short summary: method, fee formula, anything excluded (e.g. Walmart)' },
+        link: { type: 'string', description: 'URL of the claim document, if it lives somewhere (Drive…)' },
       },
-      required: ['brandId', 'marketplace', 'name', 'start', 'end'], additionalProperties: false,
+      required: ['brandId', 'name', 'periods', 'lines'], additionalProperties: false,
     },
     handler: async args => {
-      const body = {
-        mp: args.marketplace, name: args.name, start: args.start, end: args.end,
-        scope: args.scope || (args.asins?.length ? 'asins' : 'catalog'), asins: args.asins || [],
-        baseOverrides: args.normalPrices, asinPct: args.asinPct, discountPct: args.discountPct,
-        eventFees: args.eventFees, feesCovered: args.feesCovered, feePct: args.feePct, feeDaily: args.feeDaily,
-        cap: args.cap, baselineFrom: args.baselineFrom, baselineTo: args.baselineTo, notes: args.notes,
-      };
-      for (const k of Object.keys(body)) if (body[k] === undefined) delete body[k];
-      const out = await localApi(`/api/promo-credits/${encodeURIComponent(args.brandId)}/events`, { method: 'POST', body });
-      return { event: slimEvent(out.event), totals: out.totals, url: 'https://app.rockymountainco.ca/promos.html' };
+      const out = await localApi('/api/promo-claims', { method: 'POST', body: args });
+      return { claim: out.claim, url: 'https://app.rockymountainco.ca/promos.html' };
     },
   },
   {
-    name: 'update_promo_event',
-    description: 'Change a promo event (re-drafts the claim). Use for: corrections (dates, ASINs, normal prices, %, fees), the three confirmations once the USER says the brand agreed (confirmDates / confirmPct / confirmFees = true), status "claimed" when the claim was sent (needs all three confirmations), and status "deducted" with actualAmount + invoiceRef when the brand deducted it on an invoice. Changing dates, % or fees clears that confirmation automatically.',
+    name: 'update_promo_claim',
+    description: 'Change a logged promo claim: corrections (name, periods, lines — send the FULL lines/periods array, it replaces), status (draft | claimed | deducted), and when the brand deducted it: status "deducted" + actualAmount (claim currency) + invoiceRef. A deducted amount that differs from the claim rescales the credit in margin. Set delete: true to remove a claim logged by mistake.',
     inputSchema: {
       type: 'object',
       properties: {
-        eventId: { type: 'string' },
-        name: { type: 'string' }, start: { type: 'string' }, end: { type: 'string' },
-        scope: { type: 'string', enum: ['asins', 'catalog'] }, asins: { type: 'array', items: { type: 'string' } },
-        normalPrices: { type: 'object', additionalProperties: { type: 'number' } },
-        discountPct: { type: 'number' }, asinPct: { type: 'object', additionalProperties: { type: 'number' } },
-        excludedAsins: { type: 'array', items: { type: 'string' } },
-        eventFees: { type: 'number' }, feesCovered: { type: 'boolean' }, feePct: { type: 'number' }, feePctCovered: { type: 'boolean' }, feeDaily: { type: 'number' },
-        cap: { type: 'number' },
-        confirmDates: { type: 'boolean' }, confirmPct: { type: 'boolean' }, confirmFees: { type: 'boolean' },
+        claimId: { type: 'string' },
+        name: { type: 'string' },
+        currency: { type: 'string', enum: ['CAD', 'USD', 'GBP'] },
+        periods: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' }, start: { type: 'string' }, end: { type: 'string' } }, required: ['start', 'end'], additionalProperties: false } },
+        lines: { type: 'array', items: { type: 'object', properties: { mp: { type: 'string', enum: ['CA', 'US', 'UK'] }, period: { type: 'number' }, discount: { type: 'number' }, fees: { type: 'number' }, fx: { type: 'number' } }, required: ['mp'], additionalProperties: false } },
         status: { type: 'string', enum: ['draft', 'claimed', 'deducted'] },
-        actualAmount: { type: 'number', description: 'What the brand actually deducted (marketplace currency)' },
+        actualAmount: { type: 'number' },
         invoiceRef: { type: 'string' },
         notes: { type: 'string' },
+        link: { type: 'string' },
+        delete: { type: 'boolean' },
       },
-      required: ['eventId'], additionalProperties: false,
+      required: ['claimId'], additionalProperties: false,
     },
     handler: async args => {
-      const { eventId, normalPrices, ...rest } = args;
-      const body = { ...rest };
-      if (normalPrices) body.baseOverrides = normalPrices;
-      const out = await localApi(`/api/promo-credits/events/${encodeURIComponent(eventId)}`, { method: 'PUT', body });
-      return { event: slimEvent(out.event), totals: out.totals, url: 'https://app.rockymountainco.ca/promos.html' };
+      const { claimId, delete: del, ...body } = args;
+      if (del) { await localApi(`/api/promo-claims/${encodeURIComponent(claimId)}`, { method: 'DELETE' }); return { deleted: claimId }; }
+      const out = await localApi(`/api/promo-claims/${encodeURIComponent(claimId)}`, { method: 'PUT', body });
+      return { claim: out.claim, url: 'https://app.rockymountainco.ca/promos.html' };
     },
-  },
-  {
-    name: 'set_promo_terms',
-    description: 'Save a brand\'s negotiated promo terms (new events start from them): discountPct = % of the discount the brand covers, feePctCovered = covers the % deal fee, feesCovered = covers daily/flat deal fees, notes. Only when the user states the terms.',
-    inputSchema: {
-      type: 'object',
-      properties: { brandId: { type: 'string' }, discountPct: { type: 'number' }, feePctCovered: { type: 'boolean' }, feesCovered: { type: 'boolean' }, notes: { type: 'string' } },
-      required: ['brandId', 'discountPct'], additionalProperties: false,
-    },
-    handler: args => localApi(`/api/promo-credits/${encodeURIComponent(args.brandId)}/rule`, { method: 'PUT', body: { discountPct: args.discountPct, feePctCovered: args.feePctCovered, feesCovered: args.feesCovered, notes: args.notes } }),
   },
   {
     name: 'list_settlements',
@@ -390,7 +368,7 @@ async function handleMessage(msg) {
         protocolVersion,
         capabilities: { tools: {} },
         serverInfo: { name: 'RMC Brand Dashboard', version: '1.0.0' },
-        instructions: 'Tools over the RMC brand dashboard (read-only except promo credits: create_promo_event / update_promo_event / set_promo_terms log brand-funded event discounts — from Seller Central deal screenshots pasted into the chat — so they land in margin). Amazon CA/US/UK sales, sessions, ads, search terms, Data Dive keywords). Start with list_brands to get brand ids. Ad data: get_brand_report is Sponsored Products only (7-day attribution); get_brand_ads adds SB/SD + true TACOS. Always state the period and pull time next to any number you quote.',
+        instructions: 'Tools over the RMC brand dashboard: Amazon CA/US/UK sales, sessions, ads, search terms, Data Dive keywords. Read-only except promo claims: log_promo_claim / update_promo_claim record a brand promo claim built in the chat (discount owed + deal fees per marketplace) so it lands in margin. Start with list_brands to get brand ids. Ad data: get_brand_report is Sponsored Products only (7-day attribution); get_brand_ads adds SB/SD + true TACOS. Always state the period and pull time next to any number you quote.',
       });
     }
     case 'ping':

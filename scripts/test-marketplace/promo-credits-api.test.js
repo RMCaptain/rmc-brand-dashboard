@@ -1,5 +1,5 @@
 'use strict';
-// Brand promo credits end to end on a dedicated stub (STUB_PROMO=1): the range
+// Brand promo claims end to end on a dedicated stub (STUB_PROMO=1): the range
 // payload carries slice.promoCredit, Sellerboard netProfit has it folded in,
 // and MpScope.skuNet (the shared page math) adds it on component slices.
 const assert = require('assert');

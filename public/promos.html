@@ -9,7 +9,7 @@
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="stylesheet" href="/style.css" />
   <script src="/mobile-nav.js" defer></script>
-  <script src="/promo-credits.js"></script>
+  <script src="/promo-claims.js"></script>
 </head>
 <body class="min-h-screen">
 
@@ -34,17 +34,15 @@
   <div class="max-w-screen-xl mx-auto px-6 py-6">
     <div class="mb-5">
       <h1 class="text-base font-semibold text-white">Promos</h1>
-      <p class="text-xs mt-1" style="color:var(--text-3)">Brand-funded event discounts and deal fees (Black Friday, Cyber Monday, Prime Day…). Each event's credit and deal fees land in margin on the event days. Amounts are in each marketplace's own currency.</p>
+      <p class="text-xs mt-1" style="color:var(--text-3)">Promo claims sent to brands: the event discount they owe plus the deal fees they reimburse, deducted on the next invoice. A claimed amount counts in margin on the event days.</p>
     </div>
     <div class="rmc-card">
-      <div class="px-5 py-5" id="promoCreditsBody"><span class="text-sm" style="color:var(--text-2)">Loading…</span></div>
+      <div class="px-5 py-5" id="promoClaimsBody"><span class="text-sm" style="color:var(--text-2)">Loading…</span></div>
     </div>
   </div>
 
   <script>
-    PromoCredits.init(null, { all: true });
-    const pre = new URLSearchParams(location.search).get('brand');
-    if (pre) { PromoCredits._state.filter.brand = pre; }
+    PromoClaims.init(null, { brand: new URLSearchParams(location.search).get('brand') || '' });
   </script>
 </body>
 </html>

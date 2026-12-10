@@ -58,11 +58,10 @@ GET  /api/reconciliation            Amazon vs Sellerboard ledger (?from&to&scope
 POST /api/digest/weekly             WoW per-brand Slack digest (cron Mon 13:00 UTC; ?dry=1 previews)
 POST /api/digest/margin-guard       7d vs prior-28d margin/TACOS anomaly check (cron daily 13:30 UTC, posts only on anomalies; ?dry=1; MG_* env tunes thresholds)
 GET  /api/cogs-gaps                 missing-Sellerboard-cost worklist, 30d revenue-ranked (admin.html section + weekly digest footer)
-GET  /api/promo-credits/:brandId    brand promo credit terms + events
-PUT  /api/promo-credits/:brandId/rule   negotiated terms (admin)
-POST /api/promo-credits/:brandId/events create + draft an event (mp, start, end, baselineFrom/To, eventFees, cap)
-PUT  /api/promo-credits/events/:id  edit / overrides / status draft|claimed|deducted (+actualAmount, invoiceRef) → recalculates
-GET  /api/promo-credits/events/:id/claim.csv   claim sheet for the brand
+GET  /api/promo-claims              brand promo claims (?brand=)
+POST /api/promo-claims              log a claim: brandId, name, currency, periods[{label,start,end}], lines[{mp,period,discount,fees,fx}], status
+PUT  /api/promo-claims/:id          edit / status draft|claimed|deducted (+actualAmount, invoiceRef) → re-spreads
+DELETE /api/promo-claims/:id
 ```
 
 ## Sellerboard (external reference)
@@ -93,23 +92,26 @@ converted to native at ingest): `sync/cogsSb.js` refreshes per-ASIN unit
 costs into `brand.cogsSb` after every feed sync; manual entries are
 fallback only. Inbound transportation rides `amazon_fees`, never COGS.
 
-## Brand promo credits
-Brands reimburse event discounts + event fees as a deduction on the next due
-invoice (terms negotiated per brand). `sync/promoCredits.js` drafts each event:
-(normal price - event-day price) x units + Sellerboard promo value, x coverage %,
-+ event fees, capped; normal price = avg realized price over the event's
-normal-price window (default 14 days before). Allocated per ASIN per event day
-into `promo_credit_daily`; the range builder adds `slice.promoCredit` (native)
-and folds it into Sellerboard `netProfit`; component formulas add it explicitly.
-Drafts re-run after every Sellerboard ingest; a confirmed deduction rescales to
-the real amount. Product costs stay at full invoice price (never net the credit
-into COGS). v2: scope = entire catalog or picked ASINs; per-ASIN coverage %
-(`asin_pct`); Amazon deal fees (% of deal sales, base fee/day x days, flat per
-event) booked as a cost (`fee_cost` → `slice.dealFees`, the per-product feed
-never carries them) with the covered share in the credit; three confirmations
-(dates, %, fees) required before status claimed/deducted, auto-cleared when
-their fields change. UI: Promos page (`promos.html`, nav) + brand.html card,
-both `public/promo-credits.js`. `GET /api/promo-credits` = every brand.
+## Brand promo claims (2026-12-10; replaced the 12-03 calculator)
+Brands reimburse event discounts + Amazon deal fees as a deduction on the next
+due invoice. The claim is built elsewhere (Mike's Claude claim chat) and logged
+as totals: per marketplace (CA/US/UK only; Walmart is tracked outside the app)
+the discount owed + deal fees, in the claim currency (usually CAD, `fx` =
+claim-currency per 1 native, else the stored daily rate), over one or more
+event periods. `sync/promoClaims.js` converts each line to native and spreads
+it over the brand's sales per ASIN per day in its period(s) into
+`promo_claim_daily` (Sellerboard rows, else Amazon; evenly if no sales yet).
+Credit = discount + fees, fees also booked as a cost (`fee_cost` →
+`slice.dealFees`, the per-product feed never carries deal fees), so the
+discount is the margin lift. Counted once status = claimed (draft = not in
+margin); deducted with a different amount rescales the credit. The range
+builder adds `slice.promoCredit` (native) and folds credit - fee into
+Sellerboard `netProfit`; component formulas add it explicitly. Product costs
+stay at full invoice price. Re-spread after every Sellerboard ingest (periods
+ending in the last 45 days). In: connector `log_promo_claim` /
+`update_promo_claim` / `get_promo_claims`, or the Promos page form
+(`promos.html` + brand.html card, `public/promo-claims.js`). Old
+`promo_credit_*` tables are kept but unused.
 
 ## Preset snapshots — integrity rules (incident 2026-12-04)
 Period cards / brand tables read per-period presets. On 2026-12-04 the single

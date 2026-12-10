@@ -173,7 +173,6 @@ const ADMIN_ONLY = [
   ['GET',    /^\/api\/admin\/mcp-url$/],
   ['POST',   /^\/api\/traffic\/refresh$/],
   ['POST',   /^\/api\/orders\/(repull|heal)$/],
-  ['PUT',    /^\/api\/promo-credits\/[^/]+\/rule$/],   // negotiated brand terms
 ];
 app.use((req, res, next) => {
   if (!ADMIN_ONLY.some(([m, re]) => m === req.method && re.test(req.path))) return next();
@@ -4358,17 +4357,17 @@ async function buildBrandMetricsForRange(from, to, presetKey = null, { fresh = f
 async function buildBrandMetricsForRangeUncached(from, to, presetKey = null) {
   const [built, credits] = await Promise.all([
     buildBrandMetricsForRangeCore(from, to, presetKey),
-    require('./sync/promoCredits').loadCreditsForRange(supabase, from, to),
+    require('./sync/promoClaims').loadCreditsForRange(supabase, from, to),
   ]);
   return applyPromoCredits(built, credits);
 }
 
-// Brand promo credits (sync/promoCredits.js) as their own income line:
+// Brand promo claims (sync/promoClaims.js) as their own income line:
 // slice.promoCredit (native currency) on each sku / brand-summary marketplace
 // slice in the range. A Sellerboard-resolved slice's netProfit is THE number
 // every page and digest sums, so the credit is folded into it; component
 // formulas (revenue - COGS - fees - ads - refunds) add slice.promoCredit
-// explicitly. promoCreditEstimated = some of it is still a draft claim.
+// explicitly.
 function applyPromoCredits(built, credits) {
   if (!built?.brands || !credits || !Object.keys(credits).length) return built;
   const MPreg = require('./sync/marketplaces');
@@ -7188,7 +7187,7 @@ app.post('/api/sellerboard/sync', async (req, res) => {
         .catch(e => console.warn('[sellerboard/sync] SB COGS refresh failed (non-fatal):', e.message));
       await require('./sync/titlesSb').syncTitlesFromSellerboard({ supabase, mutateBrands, label: 'Sellerboard-manual-Titles' })
         .catch(e => console.warn('[sellerboard/sync] SB title fill failed (non-fatal):', e.message));
-      await recomputeOpenPromoDrafts('Sellerboard-manual-PromoCredits');
+      await respreadRecentPromoClaims('Sellerboard-manual-PromoClaims');
     }
     const recon = ingest.feeds.some(f => f.status === 'ok') && req.query.reconcile !== '0'
       ? await reconcileSellerboard({ supabase, loadBrands, label: 'Reconcile-manual' })
@@ -7239,37 +7238,27 @@ app.get('/api/reconciliation', async (req, res) => {
 // client converts to display currency and lays out the recon.
 const feeCache = new Map();   // `${from}|${to}|${brandId}` → { data, at }
 const FEE_CACHE_MS = 2 * 60 * 1000;
-// ── Brand promo credits (Mike, 2026-12-03) ──────────────────────────────────
-// Brands reimburse event discounts + event fees as a deduction on the next
-// due invoice; terms negotiated per brand. Events draft a claim from real
-// sales and the credit lands in margin on the event days (promo_credit_daily
-// → range builder slice.promoCredit). See sync/promoCredits.js.
-const promoCredits = require('./sync/promoCredits');
-const PC_DATE = /^\d{4}-\d{2}-\d{2}$/;
+// ── Brand promo claims (Mike, 2026-12-10) ───────────────────────────────────
+// Brands reimburse event discounts + Amazon deal fees as a deduction on the
+// next due invoice. The claim is worked out elsewhere (a Claude chat builds
+// the reconciliation sent to the brand) and logged here as totals per
+// marketplace over the event period(s); once claimed it lands in margin on
+// the event days (promo_claim_daily → range builder slice.promoCredit).
+// Replaces the 2026-12-03 calculator. See sync/promoClaims.js.
+const promoClaims = require('./sync/promoClaims');
 
-function pcBrandContext(brand, ev) {
-  const titles = {};
-  for (const a of (brand.asins || [])) {
-    titles[a] = brand.asinConfig?.[a]?.supplierName?.trim() || brand.asinTitles?.[a] || null;
-  }
-  // Picked-ASIN events read only those ASINs (an ASIN since moved to another
-  // brand still counts — the deal was made on it).
-  const asins = ev?.scope === 'asins' ? (ev.asins || []) : (brand.asins || []);
-  return { asins, titles };
-}
-
-async function pcRecompute(ev) {
+async function claimRecompute(claim) {
   const { brands } = await loadBrands();
-  const brand = brands.find(b => b.id === ev.brand_id);
-  if (!brand) throw new Error(`brand ${ev.brand_id} not found`);
-  const out = await promoCredits.recomputeEvent(supabase, ev, pcBrandContext(brand, ev));
+  const brand = brands.find(b => b.id === claim.brand_id);
+  if (!brand) throw new Error(`brand ${claim.brand_id} not found`);
+  const out = await promoClaims.recomputeClaim(supabase, claim, { asins: brand.asins || [] });
   clearRangeCache();
   schedulePromoPresetRebuild();
   return out;
 }
 
 // Preset views (brand page, period cards) read the cached preset blob, which
-// only rebuilds after a sync. A credit change re-bakes it in the background,
+// only rebuilds after a sync. A claim change re-bakes it in the background,
 // debounced so a burst of edits costs one rebuild, never alongside a sync
 // (the sync rebuilds presets itself when it finishes).
 let pcRebuildTimer = null;
@@ -7278,214 +7267,88 @@ function schedulePromoPresetRebuild() {
   pcRebuildTimer = setTimeout(async () => {
     pcRebuildTimer = null;
     if (syncState.status === 'syncing') return;
-    try { await rebuildPresetSummariesFromDaily('PromoCredits-PresetRebuild'); }
-    catch (e) { console.warn('[PromoCredits] preset rebuild failed:', e.message); }
+    try { await rebuildPresetSummariesFromDaily('PromoClaims-PresetRebuild'); }
+    catch (e) { console.warn('[PromoClaims] preset rebuild failed:', e.message); }
   }, 20000);
 }
 
-// Re-draft open events after fresh sales land (Sellerboard ingest). Drafts
-// only — a claimed or deducted event keeps the number that was sent.
-async function recomputeOpenPromoDrafts(tag = 'PromoCredits') {
+// Re-spread recent claims after fresh sales land (Sellerboard ingest): the
+// totals never change, only which ASIN-days carry them.
+async function respreadRecentPromoClaims(tag = 'PromoClaims') {
   try {
+    const { data, error } = await supabase.from('promo_claims').select('*').in('status', ['claimed', 'deducted']);
+    if (error) { if (!/does not exist|schema cache/i.test(error.message)) console.warn(`[${tag}] claims read failed:`, error.message); return; }
     const since = pstSubtractDays(pstDateStr(), 45);
-    const { data, error } = await supabase.from('promo_credit_events').select('*').eq('status', 'draft').gte('end_date', since);
-    if (error) { if (!/does not exist|schema cache/i.test(error.message)) console.warn(`[${tag}] open drafts read failed:`, error.message); return; }
-    for (const ev of data || []) {
-      try { await pcRecompute(ev); } catch (e) { console.warn(`[${tag}] re-draft ${ev.id} failed:`, e.message); }
+    const recent = (data || []).filter(c => (c.periods || []).some(p => p.end >= since));
+    for (const c of recent) {
+      try { await claimRecompute(c); } catch (e) { console.warn(`[${tag}] re-spread ${c.id} failed:`, e.message); }
     }
-    if ((data || []).length) console.log(`[${tag}] re-drafted ${data.length} open event(s)`);
-  } catch (e) { console.warn(`[${tag}] re-draft failed:`, e.message); }
+    if (recent.length) console.log(`[${tag}] re-spread ${recent.length} claim(s)`);
+  } catch (e) { console.warn(`[${tag}] re-spread failed:`, e.message); }
 }
 
-// Request body → event columns. Only fields present are returned.
-function pcEventFields(b, { creating = false } = {}) {
-  const f = {};
-  const err = msg => { const e = new Error(msg); e.status = 400; throw e; };
-  if (b.name !== undefined) { const n = String(b.name || '').trim(); if (!n) err('name required'); f.name = n.slice(0, 120); }
-  for (const [k, col] of [['start', 'start_date'], ['end', 'end_date']]) {
-    if (b[k] !== undefined) { if (!PC_DATE.test(String(b[k]))) err(`${k} must be YYYY-MM-DD`); f[col] = b[k]; }
-  }
-  for (const [k, col] of [['baselineFrom', 'baseline_from'], ['baselineTo', 'baseline_to']]) {
-    if (b[k] !== undefined) { if (b[k] && !PC_DATE.test(String(b[k]))) err(`${k} must be YYYY-MM-DD`); f[col] = b[k] || null; }
-  }
-  if (b.discountPct !== undefined) { const v = Number(b.discountPct); if (!(v >= 0 && v <= 100)) err('discountPct must be 0-100'); f.discount_pct = v; }
-  if (b.scope !== undefined) { if (!['catalog', 'asins'].includes(b.scope)) err('scope must be catalog|asins'); f.scope = b.scope; }
-  if (b.asins !== undefined) f.asins = [...new Set((Array.isArray(b.asins) ? b.asins : String(b.asins || '').split(/[\s,;]+/)).map(a => String(a).trim().toUpperCase()).filter(a => /^[A-Z0-9]{10}$/.test(a)))];
-  if (b.asinPct !== undefined) {
-    const o = {};
-    for (const [a, v] of Object.entries(b.asinPct || {})) {
-      if (v === null || v === '') continue;
-      const n = Number(v); if (!(n >= 0 && n <= 100)) err(`coverage for ${a} must be 0-100`);
-      o[String(a).toUpperCase()] = n;
-    }
-    f.asin_pct = o;
-  }
-  // Deal fees, native currency: % of deal sales, daily base x days, flat per event.
-  const nonNeg = (k, col) => { if (b[k] !== undefined) { const v = Number(b[k] || 0); if (!(v >= 0)) err(`${k} must be >= 0`); f[col] = v; } };
-  nonNeg('feePct', 'fee_pct'); nonNeg('feeDaily', 'fee_daily'); nonNeg('eventFees', 'event_fees');
-  if (b.feeDays !== undefined) { if (b.feeDays === null || b.feeDays === '') f.fee_days = null; else { const v = parseInt(b.feeDays, 10); if (!(v >= 0)) err('feeDays must be >= 0'); f.fee_days = v; } }
-  if (b.feePctCovered !== undefined) f.fee_pct_covered = !!b.feePctCovered;
-  if (b.feesCovered !== undefined) f.fees_covered = !!b.feesCovered;
-  if (b.cap !== undefined) { if (b.cap === null || b.cap === '') f.cap = null; else { const v = Number(b.cap); if (!(v >= 0)) err('cap must be >= 0'); f.cap = v; } }
-  if (b.baseOverrides !== undefined) {
-    const o = {};
-    for (const [a, v] of Object.entries(b.baseOverrides || {})) if (v !== null && v !== '' && Number(v) > 0) o[String(a).toUpperCase()] = Number(v);
-    f.base_overrides = o;
-  }
-  if (b.excludedAsins !== undefined) f.excluded_asins = [...new Set((b.excludedAsins || []).map(a => String(a).toUpperCase()))];
-  if (b.status !== undefined) { if (!['draft', 'claimed', 'deducted'].includes(b.status)) err('status must be draft|claimed|deducted'); f.status = b.status; }
-  if (b.actualAmount !== undefined) { if (b.actualAmount === null || b.actualAmount === '') f.actual_amount = null; else { const v = Number(b.actualAmount); if (!Number.isFinite(v)) err('actualAmount must be a number'); f.actual_amount = v; } }
-  if (b.invoiceRef !== undefined) f.invoice_ref = String(b.invoiceRef || '').trim().slice(0, 80) || null;
-  if (b.notes !== undefined) f.notes = String(b.notes || '').slice(0, 2000) || null;
-  if (creating && (!f.name || !f.start_date || !f.end_date)) err('name, start and end are required');
-  return f;
-}
+const claimBrandList = brands => brands.filter(b => b.id !== 'unknown-brand').map(b => ({ id: b.id, name: b.name })).sort((a, b) => a.name.localeCompare(b.name));
 
-// Confirmations: dates, coverage %, fee coverage. Each is cleared when the
-// fields it vouches for change, and a claim can't be sent (claimed /
-// deducted) until all three are confirmed with the brand.
-const PC_CONFIRM = {
-  dates: { key: 'confirmDates', cols: ['start_date', 'end_date'] },
-  pct:   { key: 'confirmPct',   cols: ['discount_pct', 'asin_pct', 'scope', 'asins'] },
-  fees:  { key: 'confirmFees',  cols: ['fee_pct', 'fee_pct_covered', 'fee_daily', 'fee_days', 'event_fees', 'fees_covered'] },
-};
-function pcApplyConfirmations(cur, f, body, actor) {
-  const now = new Date().toISOString();
-  for (const [name, { key, cols }] of Object.entries(PC_CONFIRM)) {
-    const changed = cur && cols.some(c => c in f && JSON.stringify(f[c]) !== JSON.stringify(cur[c]));
-    if (body[key] === true) { f[`${name}_confirmed_by`] = actor; f[`${name}_confirmed_at`] = now; }
-    else if (body[key] === false || changed) { f[`${name}_confirmed_by`] = null; f[`${name}_confirmed_at`] = null; }
-  }
-}
-
-function pcValidate(ev) {
-  const err = msg => { const e = new Error(msg); e.status = 400; throw e; };
-  if (ev.end_date < ev.start_date) err('end must be on or after start');
-  if (ev.scope === 'asins' && !(ev.asins || []).length) err('pick at least one ASIN, or use the entire catalog');
-  if (['claimed', 'deducted'].includes(ev.status)) {
-    const missing = Object.keys(PC_CONFIRM).filter(n => !ev[`${n}_confirmed_at`]);
-    if (missing.length) err(`confirm ${missing.map(n => ({ dates: 'the dates', pct: 'the coverage %', fees: 'the fee coverage' }[n])).join(', ')} with the brand first`);
-  }
-  if (ev.baseline_from && ev.baseline_to) {
-    if (ev.baseline_to < ev.baseline_from) err('normal-price window: end before start');
-    if (ev.baseline_to >= ev.start_date) err('normal-price window must end before the event starts');
-  }
-  if (ev.status === 'deducted' && ev.actual_amount == null) err('enter the amount the brand deducted before marking it deducted');
-}
-
-// Every brand's events (the Promos page).
-app.get('/api/promo-credits', async (req, res) => {
+// Every brand's claims (Promos page), or one brand's (?brand=).
+app.get('/api/promo-claims', async (req, res) => {
   try {
-    const [{ data: rules, error: rErr }, { data: events, error: eErr }] = await Promise.all([
-      supabase.from('promo_credit_rules').select('*'),
-      supabase.from('promo_credit_events').select('*').order('start_date', { ascending: false }),
-    ]);
-    if (rErr || eErr) throw new Error((rErr || eErr).message);
+    let q = supabase.from('promo_claims').select('*').order('created_at', { ascending: false });
+    if (req.query.brand) q = q.eq('brand_id', String(req.query.brand));
+    const { data, error } = await q;
+    if (error) throw new Error(error.message);
     const { brands } = await loadBrands();
-    res.json({ rules: rules || [], events: events || [], brands: brands.filter(b => b.id !== 'unknown-brand').map(b => ({ id: b.id, name: b.name })).sort((a, b) => a.name.localeCompare(b.name)) });
-  } catch (e) { console.error('[promo-credits/all]', e.message); res.status(500).json({ error: e.message }); }
+    const claims = (data || []).sort((a, b) => String(b.periods?.[0]?.start || '').localeCompare(String(a.periods?.[0]?.start || '')));
+    res.json({ claims, brands: claimBrandList(brands) });
+  } catch (e) { console.error('[promo-claims]', e.message); res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/promo-credits/:brandId', async (req, res) => {
-  try {
-    const [{ data: rule, error: rErr }, { data: events, error: eErr }] = await Promise.all([
-      supabase.from('promo_credit_rules').select('*').eq('brand_id', req.params.brandId).maybeSingle(),
-      supabase.from('promo_credit_events').select('*').eq('brand_id', req.params.brandId).order('start_date', { ascending: false }),
-    ]);
-    if (rErr || eErr) throw new Error((rErr || eErr).message);
-    const { brands } = await loadBrands();
-    const brand = brands.find(b => b.id === req.params.brandId);
-    const { titles } = brand ? pcBrandContext(brand) : { titles: {} };
-    res.json({ rule: rule || null, events: events || [], brand: brand ? { id: brand.id, name: brand.name } : null,
-      asins: (brand?.asins || []).map(a => ({ asin: a, title: titles[a] || null })) });
-  } catch (e) { console.error('[promo-credits]', e.message); res.status(500).json({ error: e.message }); }
-});
-
-app.put('/api/promo-credits/:brandId/rule', async (req, res) => {
+app.post('/api/promo-claims', async (req, res) => {
   try {
     const b = req.body || {};
-    const pct = Number(b.discountPct);
-    if (!(pct >= 0 && pct <= 100)) return res.status(400).json({ error: 'discountPct must be 0-100' });
-    const row = { brand_id: req.params.brandId, discount_pct: pct, fees_covered: b.feesCovered !== false, fee_pct_covered: b.feePctCovered !== false,
-      notes: String(b.notes || '').slice(0, 2000) || null, updated_by: actorFrom(req), updated_at: new Date().toISOString() };
-    const { data, error } = await supabase.from('promo_credit_rules').upsert(row, { onConflict: 'brand_id' }).select('*').single();
-    if (error) throw new Error(error.message);
-    res.json({ rule: data });
-  } catch (e) { console.error('[promo-credits/rule]', e.message); res.status(500).json({ error: e.message }); }
-});
-
-app.post('/api/promo-credits/:brandId/events', async (req, res) => {
-  try {
-    const MPreg = require('./sync/marketplaces');
-    const mpId = MPreg.idByCode(String(req.body?.mp || ''));
-    if (!mpId) return res.status(400).json({ error: 'mp must be a marketplace code (CA, US, UK)' });
     const { brands } = await loadBrands();
-    if (!brands.some(b => b.id === req.params.brandId)) return res.status(404).json({ error: 'brand not found' });
-    const { data: rule } = await supabase.from('promo_credit_rules').select('*').eq('brand_id', req.params.brandId).maybeSingle();
-    const f = pcEventFields(req.body || {}, { creating: true });
-    const row = {
-      brand_id: req.params.brandId, mp_id: mpId, currency: MPreg.currencyOf(mpId),
-      discount_pct: rule?.discount_pct ?? 100, fees_covered: rule?.fees_covered ?? true,
-      fee_pct_covered: rule?.fee_pct_covered ?? true,
-      status: 'draft', created_by: actorFrom(req), ...f,
-    };
-    pcApplyConfirmations(null, row, req.body || {}, actorFrom(req));
-    pcValidate(row);
-    const { data: ev, error } = await supabase.from('promo_credit_events').insert(row).select('*').single();
+    if (!brands.some(x => x.id === b.brandId)) return res.status(400).json({ error: `brandId "${b.brandId || ''}" not found (use list_brands ids)` });
+    const f = promoClaims.claimFields(b, { creating: true });
+    const actor = actorFrom(req);
+    const row = { brand_id: b.brandId, currency: 'CAD', status: 'claimed', ...f, created_by: actor, updated_by: actor };
+    row.total = promoClaims.claimTotal(row.lines);
+    promoClaims.validateClaim(row);
+    const { data: claim, error } = await supabase.from('promo_claims').insert(row).select('*').single();
     if (error) throw new Error(error.message);
-    const out = await pcRecompute(ev);
-    res.json(out);
-  } catch (e) { console.error('[promo-credits/create]', e.message); res.status(e.status || 500).json({ error: e.message }); }
+    res.json(await claimRecompute(claim));
+  } catch (e) { console.error('[promo-claims/create]', e.message); res.status(e.status || 500).json({ error: e.message }); }
 });
 
-app.put('/api/promo-credits/events/:id', async (req, res) => {
+app.put('/api/promo-claims/:id', async (req, res) => {
   try {
-    const { data: cur, error } = await supabase.from('promo_credit_events').select('*').eq('id', req.params.id).maybeSingle();
+    const { data: cur, error } = await supabase.from('promo_claims').select('*').eq('id', req.params.id).maybeSingle();
     if (error) throw new Error(error.message);
-    if (!cur) return res.status(404).json({ error: 'event not found' });
-    const f = pcEventFields(req.body || {});
-    pcApplyConfirmations(cur, f, req.body || {}, actorFrom(req));
+    if (!cur) return res.status(404).json({ error: 'claim not found' });
+    const f = promoClaims.claimFields(req.body || {});
+    if (req.body?.brandId !== undefined) {
+      const { brands } = await loadBrands();
+      if (!brands.some(x => x.id === req.body.brandId)) return res.status(400).json({ error: 'brand not found' });
+      f.brand_id = req.body.brandId;
+    }
     const next = { ...cur, ...f };
-    pcValidate(next);
-    const { data: ev, error: uErr } = await supabase.from('promo_credit_events')
-      .update({ ...f, updated_at: new Date().toISOString() }).eq('id', cur.id).select('*').single();
+    next.total = promoClaims.claimTotal(next.lines);
+    promoClaims.validateClaim(next);
+    const { data: claim, error: uErr } = await supabase.from('promo_claims')
+      .update({ ...f, total: next.total, updated_by: actorFrom(req), updated_at: new Date().toISOString() }).eq('id', cur.id).select('*').single();
     if (uErr) throw new Error(uErr.message);
-    res.json(await pcRecompute(ev));
-  } catch (e) { console.error('[promo-credits/update]', e.message); res.status(e.status || 500).json({ error: e.message }); }
+    res.json(await claimRecompute(claim));
+  } catch (e) { console.error('[promo-claims/update]', e.message); res.status(e.status || 500).json({ error: e.message }); }
 });
 
-app.post('/api/promo-credits/events/:id/recalculate', async (req, res) => {
+app.delete('/api/promo-claims/:id', async (req, res) => {
   try {
-    const { data: ev, error } = await supabase.from('promo_credit_events').select('*').eq('id', req.params.id).maybeSingle();
-    if (error) throw new Error(error.message);
-    if (!ev) return res.status(404).json({ error: 'event not found' });
-    res.json(await pcRecompute(ev));
-  } catch (e) { console.error('[promo-credits/recalc]', e.message); res.status(500).json({ error: e.message }); }
-});
-
-app.delete('/api/promo-credits/events/:id', async (req, res) => {
-  try {
-    const { error } = await supabase.from('promo_credit_events').delete().eq('id', req.params.id);
+    const { error } = await supabase.from('promo_claims').delete().eq('id', req.params.id);
     if (error) throw new Error(error.message);
     clearRangeCache();
     schedulePromoPresetRebuild();
     res.json({ ok: true });
-  } catch (e) { console.error('[promo-credits/delete]', e.message); res.status(500).json({ error: e.message }); }
+  } catch (e) { console.error('[promo-claims/delete]', e.message); res.status(500).json({ error: e.message }); }
 });
 
-app.get('/api/promo-credits/events/:id/claim.csv', async (req, res) => {
-  try {
-    const { data: ev, error } = await supabase.from('promo_credit_events').select('*').eq('id', req.params.id).maybeSingle();
-    if (error) throw new Error(error.message);
-    if (!ev) return res.status(404).send('event not found');
-    const { brands } = await loadBrands();
-    const brand = brands.find(b => b.id === ev.brand_id);
-    const fname = `${(brand?.name || ev.brand_id)} ${ev.name} claim`.replace(/[^\w.-]+/g, '-').replace(/-+/g, '-');
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${fname}.csv"`);
-    res.send(promoCredits.claimCsv(ev, brand?.name));
-  } catch (e) { console.error('[promo-credits/csv]', e.message); res.status(500).send(e.message); }
-});
 
 // ── Settlement + fee-preview readers (FBA fee audit skill, Mike 2026-11-27) ──
 // Read-only, NA credentials, marketplace CA|US, filtered server-side so the
@@ -8000,7 +7863,7 @@ app.post('/api/bulk-update', async (req, res) => {
 // standing scripts/run-migration.js flow still covers everything else. Only
 // migrations listed here run, and each MUST be safe to re-run on every boot
 // (CREATE TABLE / CREATE INDEX IF NOT EXISTS only — no data rewrites).
-const BOOT_MIGRATIONS = ['sql/daily-fees-asin.sql', 'sql/fx-rates.sql', 'sql/sellerboard-daily.sql', 'sql/metric-reconciliation.sql', 'sql/perf-indexes.sql', 'sql/promo-credits.sql', 'sql/enable-rls.sql', 'sql/sellerboard-fee-detail.sql', 'sql/inventory-reserved-detail.sql'];
+const BOOT_MIGRATIONS = ['sql/daily-fees-asin.sql', 'sql/fx-rates.sql', 'sql/sellerboard-daily.sql', 'sql/metric-reconciliation.sql', 'sql/perf-indexes.sql', 'sql/promo-credits.sql', 'sql/promo-claims.sql', 'sql/enable-rls.sql', 'sql/sellerboard-fee-detail.sql', 'sql/inventory-reserved-detail.sql'];
 async function ensureBootMigrations() {
   if (!process.env.DATABASE_URL) {
     console.log('[BootMigrate] DATABASE_URL not set — skipped (use scripts/run-migration.js)');
@@ -8933,7 +8796,7 @@ function scheduleDailySync() {
     try {
       await require('./sync/titlesSb').syncTitlesFromSellerboard({ supabase, mutateBrands, label: `${tag}-Titles` });
     } catch (e) { console.warn(`[${tag}] SB title fill failed (non-fatal):`, e.message); }
-    await recomputeOpenPromoDrafts(`${tag}-PromoCredits`);
+    await respreadRecentPromoClaims(`${tag}-PromoClaims`);
     const recon = await reconcileSellerboard({ supabase, loadBrands, label: tag });
     // Background: re-pull Amazon days that fell short of Sellerboard.
     setImmediate(() => healAmazonDaysFromSellerboard(`${tag}-OrdersHeal`).catch(e => console.warn(`[${tag}] orders heal failed:`, e.message)));

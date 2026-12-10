@@ -13,7 +13,7 @@
   <script src="/period-cards.js"></script>
   <script src="/fee-breakdown.js"></script>
   <script src="/sku-detail.js"></script>
-  <script src="/promo-credits.js"></script>
+  <script src="/promo-claims.js"></script>
   <style>
     #salesPopup, #inventoryPopup { pointer-events: none; transition: opacity 0.1s ease; }
     .asin-remove-btn { opacity: 0; transition: opacity 0.15s ease; }
@@ -154,14 +154,14 @@
       </div>
     </div>
 
-    <!-- Brand promo credits — brand-funded event discounts (Mike, 2026-12-03).
-         Rendered by /promo-credits.js; credit lands in margin on event days. -->
+    <!-- Brand promo claims — brand-funded event discounts + deal fees (Mike, 2026-12-10).
+         Rendered by /promo-claims.js; a claimed amount lands in margin on the event days. -->
     <div class="rmc-card mt-6" id="promoCreditsCard">
       <div class="px-5 py-4 flex items-center justify-between" style="border-bottom:1px solid var(--border)">
-        <h2 class="text-sm font-semibold" style="color:var(--text)">Promo credits</h2>
-        <span class="text-xs" style="color:var(--text-3)">Brand-funded event discounts, added to margin on the event days</span>
+        <h2 class="text-sm font-semibold" style="color:var(--text)">Promo claims</h2>
+        <span class="text-xs" style="color:var(--text-3)">Event discounts + deal fees the brand reimburses, in margin on the event days once claimed</span>
       </div>
-      <div class="px-5 py-4" id="promoCreditsBody"><span class="text-sm" style="color:var(--text-2)">Loading…</span></div>
+      <div class="px-5 py-4" id="promoClaimsBody"><span class="text-sm" style="color:var(--text-2)">Loading…</span></div>
     </div>
 
     <!-- Portal Access — team-side management of this brand's portal logins.
@@ -1227,9 +1227,9 @@
 
     loadBrand();
     loadPortalUsers();
-    if (window.PromoCredits) {
-      PromoCredits.onChange = () => loadBrand();   // a new/changed credit moves margin: refetch ranges
-      PromoCredits.init(brandId);
+    if (window.PromoClaims) {
+      PromoClaims.onChange = () => loadBrand();   // a new/changed claim moves margin: refetch ranges
+      PromoClaims.init(brandId);
     }
   </script>
 
