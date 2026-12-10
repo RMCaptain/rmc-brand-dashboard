@@ -213,7 +213,7 @@ const TOOLS = [
   // periods) and, once claimed, they land in margin on the event days.
   {
     name: 'get_promo_claims',
-    description: 'Logged brand promo claims (brand-funded event discounts + Amazon deal fees, claimed back from the brand as a deduction on the next invoice). Each claim: id, brand_id, name, currency (claim/invoice currency), periods [{label,start,end}], lines [{mp, period, discount, fees, fx}], total, status (draft = not sent, NOT in margin | claimed = sent, in margin | deducted = brand deducted actual_amount on invoice_ref), notes, link, allocation (how each line was spread: native currency amounts, fx used, days, ASINs). Optional brandId filter.',
+    description: 'Logged brand promo claims (brand-funded event discounts + Amazon deal fees, claimed back from the brand as a deduction on the next invoice). Each claim: id, brand_id, name, currency (claim/invoice currency), periods [{label,start,end}], lines [{mp, period, discount, fees, fx}], total (lines + other_amount), other_amount + other_note (non-Amazon part, e.g. Walmart: never in margin), status (draft = not sent, NOT in margin | claimed = sent, in margin | deducted = brand deducted actual_amount on invoice_ref), notes, link, allocation (how each line was spread: native currency amounts, fx used, days, ASINs). Optional brandId filter.',
     inputSchema: { type: 'object', properties: { brandId: { type: 'string', description: 'Brand id from list_brands (optional)' } }, additionalProperties: false },
     handler: async args => {
       const data = await localApi('/api/promo-claims' + qs({ brand: args.brandId }));
@@ -236,7 +236,7 @@ const TOOLS = [
   },
   {
     name: 'log_promo_claim',
-    description: 'Record a finished brand promo claim (the reconciliation already built in this chat) so it lands in RMC margin. One call per brand claim. periods = the event date ranges (PST days). lines = one per Amazon marketplace (CA, US, UK) — or one per marketplace per period when the claim splits by event — with discount (the discount the brand owes) and fees (the deal/coupon fees the brand reimburses), both in the claim currency (default CAD). fx = claim-currency per 1 unit of the marketplace currency when they differ (e.g. UK in a CAD claim: the GBP→CAD rate the claim used); omitted = the stored daily rate. Walmart and other non-Amazon channels are NOT logged here (tracked elsewhere) — leave them out. status defaults to claimed (= sent to the brand, counted in margin); use draft only if the claim has not been sent. Never invent amounts: use the claim\'s own totals. Show the user the returned total and allocation.',
+    description: 'Record a finished brand promo claim (the reconciliation already built in this chat) so it lands in RMC margin. One call per brand claim. periods = the event date ranges (PST days). lines = one per Amazon marketplace (CA, US, UK) — or one per marketplace per period when the claim splits by event — with discount (the discount the brand owes) and fees (the deal/coupon fees the brand reimburses), both in the claim currency (default CAD). fx = claim-currency per 1 unit of the marketplace currency when they differ (e.g. UK in a CAD claim: the GBP→CAD rate the claim used); omitted = the stored daily rate. Walmart and other non-Amazon channels go in otherAmount (+ otherNote), never in lines: they count in the claim total and the deduction match but never in Amazon margin. The claim total (lines + otherAmount) should equal the total sent to the brand. status defaults to claimed (= sent to the brand, counted in margin); use draft only if the claim has not been sent. Never invent amounts: use the claim\'s own totals. Show the user the returned total and allocation.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -261,8 +261,10 @@ const TOOLS = [
             required: ['mp'], additionalProperties: false,
           },
         },
+        otherAmount: { type: 'number', description: 'Non-Amazon part of the claim (e.g. Walmart discount + fees), claim currency' },
+        otherNote: { type: 'string', description: 'What otherAmount is, e.g. "Walmart"' },
         status: { type: 'string', enum: ['claimed', 'draft', 'deducted'] },
-        actualAmount: { type: 'number', description: 'Only with status deducted: amount the brand actually deducted, claim currency' },
+        actualAmount: { type: 'number', description: 'Only with status deducted: amount the brand actually deducted (whole claim, other channels incl.), claim currency' },
         invoiceRef: { type: 'string' },
         notes: { type: 'string', description: 'Short summary: method, fee formula, anything excluded (e.g. Walmart)' },
         link: { type: 'string', description: 'URL of the claim document, if it lives somewhere (Drive…)' },
@@ -285,8 +287,10 @@ const TOOLS = [
         currency: { type: 'string', enum: ['CAD', 'USD', 'GBP'] },
         periods: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' }, start: { type: 'string' }, end: { type: 'string' } }, required: ['start', 'end'], additionalProperties: false } },
         lines: { type: 'array', items: { type: 'object', properties: { mp: { type: 'string', enum: ['CA', 'US', 'UK'] }, period: { type: 'number' }, discount: { type: 'number' }, fees: { type: 'number' }, fx: { type: 'number' } }, required: ['mp'], additionalProperties: false } },
+        otherAmount: { type: 'number', description: 'Non-Amazon part of the claim (Walmart...), claim currency' },
+        otherNote: { type: 'string' },
         status: { type: 'string', enum: ['draft', 'claimed', 'deducted'] },
-        actualAmount: { type: 'number' },
+        actualAmount: { type: 'number', description: 'What the brand deducted for the whole claim, claim currency' },
         invoiceRef: { type: 'string' },
         notes: { type: 'string' },
         link: { type: 'string' },

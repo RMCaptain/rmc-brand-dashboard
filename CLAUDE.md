@@ -95,8 +95,8 @@ fallback only. Inbound transportation rides `amazon_fees`, never COGS.
 ## Brand promo claims (2026-12-10; replaced the 12-03 calculator)
 Brands reimburse event discounts + Amazon deal fees as a deduction on the next
 due invoice. The claim is built elsewhere (Mike's Claude claim chat) and logged
-as totals: per marketplace (CA/US/UK only; Walmart is tracked outside the app)
-the discount owed + deal fees, in the claim currency (usually CAD, `fx` =
+as totals: per marketplace (CA/US/UK; Walmart etc. go in `other_amount`: in the
+claim total and the deduction match, never in margin) the discount owed + deal fees, in the claim currency (usually CAD, `fx` =
 claim-currency per 1 native, else the stored daily rate), over one or more
 event periods. `sync/promoClaims.js` converts each line to native and spreads
 it over the brand's sales per ASIN per day in its period(s) into
@@ -104,7 +104,7 @@ it over the brand's sales per ASIN per day in its period(s) into
 Credit = discount + fees, fees also booked as a cost (`fee_cost` →
 `slice.dealFees`, the per-product feed never carries deal fees), so the
 discount is the margin lift. Counted once status = claimed (draft = not in
-margin); deducted with a different amount rescales the credit. The range
+margin); deducted with a different amount than the full claim rescales the credit. The range
 builder adds `slice.promoCredit` (native) and folds credit - fee into
 Sellerboard `netProfit`; component formulas add it explicitly. Product costs
 stay at full invoice price. Re-spread after every Sellerboard ingest (periods

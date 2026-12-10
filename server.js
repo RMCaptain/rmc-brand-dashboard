@@ -7310,7 +7310,7 @@ app.post('/api/promo-claims', async (req, res) => {
     const f = promoClaims.claimFields(b, { creating: true });
     const actor = actorFrom(req);
     const row = { brand_id: b.brandId, currency: 'CAD', status: 'claimed', ...f, created_by: actor, updated_by: actor };
-    row.total = promoClaims.claimTotal(row.lines);
+    row.total = promoClaims.fullTotal(row);
     promoClaims.validateClaim(row);
     const { data: claim, error } = await supabase.from('promo_claims').insert(row).select('*').single();
     if (error) throw new Error(error.message);
@@ -7330,7 +7330,7 @@ app.put('/api/promo-claims/:id', async (req, res) => {
       f.brand_id = req.body.brandId;
     }
     const next = { ...cur, ...f };
-    next.total = promoClaims.claimTotal(next.lines);
+    next.total = promoClaims.fullTotal(next);
     promoClaims.validateClaim(next);
     const { data: claim, error: uErr } = await supabase.from('promo_claims')
       .update({ ...f, total: next.total, updated_by: actorFrom(req), updated_at: new Date().toISOString() }).eq('id', cur.id).select('*').single();

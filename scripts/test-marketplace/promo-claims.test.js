@@ -19,7 +19,10 @@ const f = PC.claimFields(good, { creating: true });
 assert.strictEqual(f.lines[1].mp, 'UK', 'marketplace code normalized');
 assert.strictEqual(f.lines[0].period, null, 'no period = every period');
 assert.strictEqual(PC.claimTotal(f.lines), 10148.32);
-throws400(() => PC.claimFields({ ...good, lines: [{ mp: 'Walmart', discount: 68.05 }] }, { creating: true }), /Walmart is tracked outside/);
+throws400(() => PC.claimFields({ ...good, lines: [{ mp: 'Walmart', discount: 68.05 }] }, { creating: true }), /otherAmount/);
+throws400(() => PC.claimFields({ otherAmount: -1 }), /otherAmount/);
+assert.strictEqual(PC.claimFields({ otherAmount: '' }).other_amount, 0);
+assert.strictEqual(PC.fullTotal({ lines: f.lines, other_amount: 68.05 }), 10216.37, 'claim total incl. Walmart');
 throws400(() => PC.claimFields({ ...good, lines: [{ mp: 'CA', discount: -1 }] }), /0 or more/);
 throws400(() => PC.claimFields({ ...good, lines: [{ mp: 'CA' }] }), /more than 0/);
 throws400(() => PC.claimFields({ ...good, periods: [{ start: '2026-11-30', end: '2026-11-27' }] }), /before start/);
@@ -105,4 +108,14 @@ assert.strictEqual(none.lines[0].basis, 'none');
 assert.deepStrictEqual(none.daily, []);
 
 assert.deepStrictEqual(PC.centsExact([0.333, 0.333, 0.334]).reduce((s, v) => s + v, 0).toFixed(2), '1.00');
+// Other channels: in the total and the deduction match, never in margin.
+const withWm = { ...claim, other_amount: 68.05, other_note: 'Walmart' };
+const wm = PC.allocateClaim(withWm, { salesByMp: sales, asins: ['A', 'B'] });
+assert.strictEqual(wm.total, 10216.37);
+assert.strictEqual(wm.amazonTotal, 10148.32);
+assert.strictEqual(sum(wm.daily.filter(d => d.mpId === CA), 'amount'), 8388.19, 'Walmart never lands on Amazon');
+// Brand deducts the full claim: Amazon credit unchanged (factor 1).
+const wmDed = PC.allocateClaim({ ...withWm, status: 'deducted', actual_amount: 10216.37 }, { salesByMp: sales, asins: ['A', 'B'] });
+assert.strictEqual(wmDed.factor, 1);
+assert.strictEqual(sum(wmDed.daily.filter(d => d.mpId === CA), 'amount'), 8388.19);
 console.log('promo claims: OK');
