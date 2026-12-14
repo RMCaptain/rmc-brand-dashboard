@@ -60,6 +60,11 @@ PDF ~22s cold. Flag anything >30% slower; fix if the cause is in code.
 - Inventory: reserved breakdown populated for yesterday; inventory on-hand
   non-null for active ASINs.
 - Traffic: sessions/buy box present per marketplace for yesterday.
+- Sessions vs Sellerboard (incident 2026-12-14): for a mature day (D-3),
+  every ASIN Sellerboard lists must match the app's sessions EXACTLY per
+  marketplace; the app total = SB total + ASINs SB has no row for. A daily
+  app/SB ratio drifting above ~1.0 means S&T reports are covering extra
+  days again (see `stDataRange` in sync/amazon.js).
 
 ## 4. New or changed data — mapping & team usability
 - `unknown-brand` bucket: any ASINs with activity this week? Propose the
