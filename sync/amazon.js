@@ -156,12 +156,36 @@ function sleep(ms) {
 
 // ─── Reports API ─────────────────────────────────────────────────────────────
 
+// Sales & Traffic reads the DATE portion of dataStartTime / dataEndTime and
+// returns whole marketplace days for every date it covers. Callers pass a
+// PST day as PST midnight → PST 23:59:59 in UTC (08:00Z D → 07:59:59Z D+1),
+// whose UTC dates span D AND D+1: every request carried the next day too.
+// Harmless on the first "yesterday" pull (D+1 had a few hours of data,
+// ~3% high), but the day-2..4 traffic re-pull (added 2026-11-24) ran once
+// D+1 was complete and wrote ~2x sessions / page views from Nov 20 on
+// (weekly audit 2026-12-14: CA app 3,205 vs Sellerboard 1,288 on Dec 8).
+// Normalize every S&T request to whole UTC days of the intended PST dates.
+function stDataRange(dataRange) {
+  const pstDate = v => {
+    const str = String(v || '');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+    const d = new Date(str);
+    if (Number.isNaN(d.getTime())) return null;
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(d);
+  };
+  const from = pstDate(dataRange.startDate || dataRange.start);
+  const to = pstDate(dataRange.endDate || dataRange.end);
+  if (!from || !to) return dataRange;
+  return { start: `${from}T00:00:00Z`, end: `${to}T23:59:59Z` };
+}
+
 async function createReport(reportType, marketplaceIds, reportOptions, dataRange, token, { region = 'na' } = {}) {
   const body = { reportType, marketplaceIds };
   if (reportOptions) body.reportOptions = reportOptions;
   if (dataRange) {
-    body.dataStartTime = dataRange.start;
-    body.dataEndTime = dataRange.end;
+    const range = reportType === 'GET_SALES_AND_TRAFFIC_REPORT' ? stDataRange(dataRange) : dataRange;
+    body.dataStartTime = range.start;
+    body.dataEndTime = range.end;
   }
 
   for (let attempt = 1; attempt <= 5; attempt++) {
@@ -2257,4 +2281,4 @@ async function fetchListingPrices(keys, mpId, token, { byType = 'Sku' } = {}) {
   return out;
 }
 
-module.exports = { euMarketplaceIds, syncBrandMetrics, getFinancialSummary, importBrandsFromAmazon, fetchUpcsForAsins, fetchFinancialEvents, enrichListingHealth, scrapeSellerNames, fetchStrandedInventory, getAccessToken, spRequest, getMarketplaceIds, MARKETPLACE_CODE, sleep, createReport, waitForReport, downloadReport, parseSalesTrafficReport, fetchListingPrices, getPresetRanges, getAllPresetRanges, fetchSnsSubscriptions, getInventoryBySkus };
+module.exports = { stDataRange, euMarketplaceIds, syncBrandMetrics, getFinancialSummary, importBrandsFromAmazon, fetchUpcsForAsins, fetchFinancialEvents, enrichListingHealth, scrapeSellerNames, fetchStrandedInventory, getAccessToken, spRequest, getMarketplaceIds, MARKETPLACE_CODE, sleep, createReport, waitForReport, downloadReport, parseSalesTrafficReport, fetchListingPrices, getPresetRanges, getAllPresetRanges, fetchSnsSubscriptions, getInventoryBySkus };

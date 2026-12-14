@@ -47,6 +47,7 @@ function run(label, file, args = []) {
     ['orders day-write shrink guard', 'day-write-guard.test.js'],
     ['brand promo claims allocation', 'promo-claims.test.js'],
     ['promo claims in range payload', 'promo-credits-api.test.js'],
+    ['S&T report date range', 'st-range.test.js'],
     ['degraded build never cached', 'degraded-build.test.js'],
     ['preset store + save gate', 'preset-store.test.js'],
   ]) if (!run(label, path.join(DIR, file))) failures++;
