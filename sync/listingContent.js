@@ -102,9 +102,8 @@ async function fetchListingsItem(sellerId, sku, marketplaceId, token) {
 
 // SKU + marketplace per ASIN from the stored preset metrics blob.
 async function loadSkuMap(supabase) {
-  const { data, error } = await supabase.from('preset_metrics').select('data').eq('id', 'main').single();
-  if (error || !data?.data) return {};
-  const presets = data.data.presets || {};
+  let presets = {};
+  try { presets = (await require('./presetStore').loadPresets(supabase)).presets || {}; } catch { return {}; }
   const preset = presets.last30d || presets[Object.keys(presets)[0]];
   const map = {};
   for (const bm of Object.values(preset?.brands || {})) {

@@ -212,9 +212,8 @@ async function migrateLegacyImages(supabase) {
   const collected = {};
 
   // Source 1: preset_metrics
-  const { data: pmRow } = await supabase
-    .from('preset_metrics').select('data').eq('id', 'main').single();
-  const presets = pmRow?.data?.presets || {};
+  let presets = {};
+  try { presets = (await require('./presetStore').loadPresets(supabase)).presets || {}; } catch (e) { console.warn('[Images] preset read failed:', e.message); }
   for (const preset of Object.values(presets)) {
     for (const brand of Object.values(preset.brands || {})) {
       for (const sku of (brand.skus || [])) {

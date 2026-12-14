@@ -370,13 +370,18 @@ function buildTabValues(byDate, dataThrough, todayStr, sbSd = {}) {
 // Current per-ASIN stock lives in the preset_metrics blob (FBA Inventory API,
 // CA+US summed per ASIN during sync). last30d gives velocity; last7d gives the
 // recent-ad-spend signal for the "spending on low stock" flag.
+// Read through presetStore: since 2026-12-04 each preset is its own row
+// (preset:<key>) and `main` holds meta only — reading main.presets directly
+// left this tab with no products from Dec 4 to Dec 14.
 async function loadPresetBrands(supabase) {
-  const { data, error } = await supabase.from('preset_metrics').select('data').eq('id', 'main').single();
-  if (error || !data?.data) throw new Error(`preset_metrics fetch: ${error?.message || 'empty'}`);
+  const { loadPresets } = require('./presetStore');
+  const stored = await loadPresets(supabase);
+  const last30d = stored.presets?.last30d?.brands;
+  if (!last30d || !Object.keys(last30d).length) throw new Error('preset last30d is empty — refusing to write a blank inventory tab');
   return {
-    last30d:  data.data.presets?.last30d?.brands || {},
-    last7d:   data.data.presets?.last7d?.brands  || {},
-    lastSync: data.data.lastSync || null,
+    last30d,
+    last7d:   stored.presets?.last7d?.brands || {},
+    lastSync: stored.lastSync || null,
   };
 }
 
