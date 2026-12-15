@@ -72,7 +72,7 @@
       </div>
     </div>
 
-    <p id="scopeNote" class="hidden text-xs mb-4" style="color:var(--text-3)">Amazon Ads run on the CA and US profiles only — ad metrics on this marketplace are true zeros; sales are real (Sellerboard).</p>
+    <p id="scopeNote" class="hidden text-xs mb-4" style="color:var(--text-3)">No Amazon Ads data for this marketplace in this period — ad metrics are zeros; sales are real (Sellerboard).</p>
 
     <!-- KPI tiles -->
     <div id="kpiRow" class="grid grid-cols-2 md:grid-cols-5 gap-3 mb-6"></div>
@@ -171,9 +171,12 @@
       }
     }
 
-    // ── Scope + money (ads live on CA/US only) ───────────────────────────────
+    // ── Scope + money ─────────────────────────────────────────────────────────
+    // CA/US ads ride the wide {xCad, xUsd} fields; every other marketplace
+    // (UK…) arrives per marketplace in native currency as adsByMp.
     const mpF = () => MpScope.filter();
-    const adScoped = () => mpF() !== 'all' && mpF() !== 'CA' && mpF() !== 'US';
+    const hasMpAds = code => (ppcData?.brands || []).some(b => b.adsByMp?.[code]) || (ppcData?.daily || []).some(d => d.adsByMp?.[code]);
+    const adScoped = () => mpF() !== 'all' && mpF() !== 'CA' && mpF() !== 'US' && !hasMpAds(mpF());
     // {xCad, xUsd} pair → display currency under the marketplace filter.
     function val(cad, usd) {
       const useCad = mpF() === 'all' || mpF() === 'CA';
@@ -201,15 +204,36 @@
       return e ? MpScope.toDisplay(e.sales, e.currency) : 0;
     }
 
-    function slotVals(slot) {
-      // Non-ads marketplace scope: ads are true zeros, counts included
-      // (click/impression counts aren't marketplace-split, so they'd leak
-      // blended CA+US figures here otherwise).
-      if (adScoped()) return { spend: 0, sales: 0, clicks: 0, impressions: 0, orders: 0 };
-      return { spend: val(slot.spendCad, slot.spendUsd), sales: val(slot.salesCad, slot.salesUsd), clicks: slot.clicks || 0, impressions: slot.impressions || 0, orders: slot.orders || 0 };
+    function slotVals(slot, b, kind) {
+      const f = mpF();
+      const out = { spend: 0, sales: 0, clicks: 0, impressions: 0, orders: 0 };
+      // CA/US wide fields (their click/impression counts are blended CA+US,
+      // so they only count under All / CA / US).
+      if (f === 'all' || f === 'CA' || f === 'US') {
+        Object.assign(out, { spend: val(slot.spendCad, slot.spendUsd), sales: val(slot.salesCad, slot.salesUsd), clicks: slot.clicks || 0, impressions: slot.impressions || 0, orders: slot.orders || 0 });
+      }
+      // Other marketplaces, native currency → display.
+      for (const [code, m] of Object.entries(b?.adsByMp || {})) {
+        if (f !== 'all' && f !== code) continue;
+        const e = m[kind]; if (!e) continue;
+        out.spend += MpScope.toDisplay(e.spend || 0, m.currency); out.sales += MpScope.toDisplay(e.sales || 0, m.currency);
+        out.clicks += e.clicks || 0; out.impressions += e.impressions || 0; out.orders += e.orders || 0;
+      }
+      return out;
+    }
+    // One day's spend / sales under the current scope.
+    function dayVals(d) {
+      const f = mpF();
+      let spend = 0, sales = 0;
+      if (f === 'all' || f === 'CA' || f === 'US') { spend = val(d.spendCad, d.spendUsd); sales = val(d.salesCad, d.salesUsd); }
+      for (const [code, e] of Object.entries(d.adsByMp || {})) {
+        if (f !== 'all' && f !== code) continue;
+        spend += MpScope.toDisplay(e.spend || 0, e.currency); sales += MpScope.toDisplay(e.sales || 0, e.currency);
+      }
+      return { spend, sales };
     }
     function brandRow(b) {
-      const sp = slotVals(b.sp), sb = slotVals(b.sb), sd = slotVals(b.sd);
+      const sp = slotVals(b.sp, b, 'sp'), sb = slotVals(b.sb, b, 'sb'), sd = slotVals(b.sd, b, 'sd');
       const spend = sp.spend + sb.spend + sd.spend;
       const sales = sp.sales + sb.sales + sd.sales;
       const clicks = sp.clicks + sb.clicks + sd.clicks;
@@ -218,7 +242,7 @@
       const rev = revOf(b);
       return {
         brandId: b.brandId, spend, sales, clicks, impressions, orders, rev,
-        units: adScoped() ? 0 : (b.ppcUnits || 0),
+        units: (mpF() === 'all' || mpF() === 'CA' || mpF() === 'US') ? (b.ppcUnits || 0) : 0,
         cpc: clicks > 0 ? spend / clicks : null,
         cpo: orders > 0 ? spend / orders : null,
         adShare: rev > 0 ? sales / rev * 100 : null,
@@ -236,6 +260,7 @@
       const codes = new Set(['CA', 'US']);
       for (const b of (ppcData?.brands || [])) for (const c of Object.keys(b.revByMp || {})) codes.add(c);
       for (const d of (ppcData?.daily || [])) for (const c of Object.keys(d.revByMp || {})) codes.add(c);
+      for (const b of (ppcData?.brands || [])) for (const c of Object.keys(b.adsByMp || {})) codes.add(c);
       return [...codes];
     }
     function renderAll() {
@@ -271,8 +296,8 @@
     function renderCharts() {
       const days = (ppcData?.daily || []);
       const labels = days.map(d => d.date.slice(5));
-      const spend = days.map(d => val(d.spendCad, d.spendUsd));
-      const sales = days.map(d => val(d.salesCad, d.salesUsd));
+      const spend = days.map(d => dayVals(d).spend);
+      const sales = days.map(d => dayVals(d).sales);
       const acos = days.map((d, i) => sales[i] > 0 ? spend[i] / sales[i] * 100 : null);
       const tacos = days.map((d, i) => { const rev = revOf(d); return rev > 0 ? spend[i] / rev * 100 : null; });
       const gridColor = 'rgba(255,255,255,0.05)';
@@ -576,8 +601,7 @@
       const thead = document.getElementById('ppcThead'), tbody = document.getElementById('ppcTbody');
       if (!campaignData) { thead.innerHTML = ''; tbody.innerHTML = '<tr><td class="px-4 py-6 text-center" style="color:var(--text-3)">Loading campaigns…</td></tr>'; return; }
       let rows = campaignData.campaigns || [];
-      if (mpF() === 'CA' || mpF() === 'US') rows = rows.filter(c => c.profile === mpF());
-      else if (adScoped()) rows = [];
+      if (mpF() !== 'all') rows = rows.filter(c => c.profile === mpF());
       if (brandFilter) rows = rows.filter(c => (c.brands || []).includes(brandFilter));
       const w = rows[0]?.window;
       document.getElementById('tableNote').textContent = w
@@ -591,7 +615,7 @@
       const cols = visibleDefs('campaigns');
       thead.innerHTML = `<tr style="border-bottom:1px solid var(--border,#1f2937)">${cols.map(d => th(d.label, d.id, !d.left, d.locked)).join('')}</tr>`;
       // Spend/sales arrive in the profile's native currency — convert like everything else.
-      const conv = (v, profile) => MpScope.toDisplay(v || 0, profile === 'CA' ? 'CAD' : 'USD');
+      const conv = (v, profile) => MpScope.toDisplay(v || 0, ({ CA: 'CAD', US: 'USD', UK: 'GBP' })[profile] || 'USD');
       const acosColor = v => v == null ? 'var(--text-3)' : v <= 15 ? '#34d399' : v <= 30 ? '#fbbf24' : '#f87171';
       for (const c of rows) {
         c.costDisp = conv(c.cost, c.profile); c.salesDisp = conv(c.sales, c.profile);

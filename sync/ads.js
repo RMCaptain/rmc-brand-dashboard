@@ -8,18 +8,52 @@ const https = require('https');
 const zlib  = require('zlib');
 
 const MP = require('./marketplaces');
-const TOKEN_URL    = 'https://api.amazon.com/auth/o2/token';
-
-// Ads profile ids by marketplace code, driven by the registry's adsProfileEnv.
-// Codes without a configured profile simply aren't present (UK appears the
-// moment ADS_PROFILE_UK lands in env; Walmart has adsProfileEnv null).
-const PROFILES = Object.fromEntries(
-  MP.all().filter(m => m.adsProfileEnv && process.env[m.adsProfileEnv])
-    .map(m => [m.code, process.env[m.adsProfileEnv]]));
+// Login with Amazon token + consent endpoints per Ads region. A grant issued
+// in the EU (UK ad account) is refreshed against api.amazon.co.uk.
+const TOKEN_URLS = { na: 'https://api.amazon.com/auth/o2/token', eu: 'https://api.amazon.co.uk/auth/o2/token', fe: 'https://api.amazon.co.jp/auth/o2/token' };
+const AUTH_URLS  = { na: 'https://www.amazon.com/ap/oa', eu: 'https://eu.account.amazon.com/ap/oa', fe: 'https://apac.account.amazon.com/ap/oa' };
+const ADS_SCOPE  = 'advertising::campaign_management';
 
 // Region for a profile's marketplace (host + credential selection).
 function adsRegionFor(code) { const m = MP.byCode(code); return (m && m.region) || 'na'; }
 function adsHostFor(region = 'na') { return MP.ADS_HOSTS[region] || MP.ADS_HOSTS.na; }
+
+// Logins saved by the in-app "Connect" flow (ads_credentials table), loaded
+// by server.js at boot and after a connect: region -> { refreshToken,
+// profiles: { UK: '123…' } }. Env vars win when both exist.
+const _stored = {};
+function setStoredCredentials(region, cred) {
+  if (cred && cred.refreshToken) _stored[region] = { refreshToken: cred.refreshToken, profiles: cred.profiles || {} };
+  else delete _stored[region];
+  delete _tokenCaches[region];
+}
+
+// Ads profile ids by marketplace code. PROFILES is the legacy North America
+// set (CA/US) that the wide-table pulls (pullAdSpendDaily, pullBrandAdsDaily,
+// search terms, campaign snapshots) iterate with the NA login — a UK profile
+// must never enter it (it would be called with the NA token). Other regions
+// go through marketplaceProfiles() + pullMarketplaceAds().
+const PROFILES = Object.fromEntries(
+  MP.all().filter(m => m.adsProfileEnv && process.env[m.adsProfileEnv] && adsRegionFor(m.code) === 'na')
+    .map(m => [m.code, process.env[m.adsProfileEnv]]));
+
+/** Every ads marketplace with a profile: code -> { profileId, region, currency, mpId }. */
+function marketplaceProfiles() {
+  const out = {};
+  for (const m of MP.all()) {
+    if (!m.adsProfileEnv) continue;
+    const region = adsRegionFor(m.code);
+    const profileId = process.env[m.adsProfileEnv] || _stored[region]?.profiles?.[m.code];
+    if (profileId) out[m.code] = { profileId: String(profileId), region, currency: m.currency, mpId: m.id };
+  }
+  return out;
+}
+
+/** Whether a region has a usable refresh token (env or connected). */
+function hasAdsLogin(region = 'na') {
+  const suffix = region === 'na' ? '' : '_' + region.toUpperCase();
+  return !!(process.env['ADS_REFRESH_TOKEN' + suffix] || _stored[region]?.refreshToken);
+}
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 // Per-region token cache. The UK ads login is a separate grant
@@ -30,25 +64,75 @@ const _tokenCaches = {}; // region -> { token, expires }
 function adsClientId(region = 'na') {
   return (region !== 'na' && process.env['ADS_CLIENT_ID_' + region.toUpperCase()]) || process.env.ADS_CLIENT_ID;
 }
+function adsClientSecret(region = 'na') {
+  return (region !== 'na' && process.env['ADS_CLIENT_SECRET_' + region.toUpperCase()]) || process.env.ADS_CLIENT_SECRET;
+}
+
+// ── Connect flow (Login with Amazon authorization code grant) ────────────────
+function authorizeUrl(region, redirectUri, state) {
+  const u = new URL(AUTH_URLS[region] || AUTH_URLS.na);
+  u.searchParams.set('client_id', adsClientId(region));
+  u.searchParams.set('scope', ADS_SCOPE);
+  u.searchParams.set('response_type', 'code');
+  u.searchParams.set('redirect_uri', redirectUri);
+  u.searchParams.set('state', state);
+  return u.toString();
+}
+
+/** Authorization code → { refreshToken, accessToken }. Never logs the tokens. */
+async function exchangeCode(region, code, redirectUri) {
+  const res = await fetch(TOKEN_URLS[region] || TOKEN_URLS.na, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: redirectUri, client_id: adsClientId(region), client_secret: adsClientSecret(region) }),
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!d.refresh_token) throw new Error(`Amazon refused the login (${res.status}): ${d.error_description || d.error || 'no refresh token returned'}`);
+  return { refreshToken: d.refresh_token, accessToken: d.access_token };
+}
+
+/** Advertising profiles the login can see in a region. */
+async function listProfiles(region, accessToken) {
+  const res = await fetch(`https://${adsHostFor(region)}/v2/profiles`, {
+    headers: { Authorization: `Bearer ${accessToken}`, 'Amazon-Advertising-API-ClientId': adsClientId(region) },
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !Array.isArray(body)) throw new Error(`profile list failed (${res.status}): ${JSON.stringify(body).slice(0, 200)}`);
+  return body;
+}
+
+// Profile per ads marketplace in a region: the seller account for that
+// country (Amazon reports the UK as countryCode "UK"; GB accepted too).
+function pickProfiles(region, profiles) {
+  const out = {};
+  for (const m of MP.all()) {
+    if (!m.adsProfileEnv || adsRegionFor(m.code) !== region) continue;
+    const want = new Set([m.code, m.code === 'UK' ? 'GB' : m.code]);
+    const match = (profiles || []).filter(p => want.has(String(p.countryCode || '').toUpperCase()));
+    const seller = match.find(p => p.accountInfo?.type === 'seller') || match[0];
+    if (seller) out[m.code] = String(seller.profileId);
+  }
+  return out;
+}
 
 async function getAdsToken(region = 'na') {
   const c = _tokenCaches[region];
   if (c && c.expires > Date.now()) return c.token;
   const suffix = region === 'na' ? '' : '_' + region.toUpperCase();
-  const refreshToken = process.env['ADS_REFRESH_TOKEN' + suffix];
-  if (!refreshToken) throw new Error(`Ads credentials for region '${region}' are not configured (need ADS_REFRESH_TOKEN${suffix})`);
-  const res = await fetch(TOKEN_URL, {
+  const refreshToken = process.env['ADS_REFRESH_TOKEN' + suffix] || _stored[region]?.refreshToken;
+  if (!refreshToken) throw new Error(`Ads credentials for region '${region}' are not configured (connect it on the admin page, or set ADS_REFRESH_TOKEN${suffix})`);
+  const res = await fetch(TOKEN_URLS[region] || TOKEN_URLS.na, {
     method:  'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       grant_type:    'refresh_token',
       refresh_token: refreshToken,
       client_id:     adsClientId(region),
-      client_secret: (region !== 'na' && process.env['ADS_CLIENT_SECRET' + suffix]) || process.env.ADS_CLIENT_SECRET,
+      client_secret: adsClientSecret(region),
     }),
   });
   const d = await res.json();
-  if (!d.access_token) throw new Error('Ads token error: ' + JSON.stringify(d));
+  if (!d.access_token) throw new Error('Ads token error: ' + JSON.stringify({ error: d.error, error_description: d.error_description }));
   _tokenCaches[region] = { token: d.access_token, expires: Date.now() + (d.expires_in - 60) * 1000 };
   return _tokenCaches[region].token;
 }
@@ -112,14 +196,14 @@ async function createAdReport(profileId, token, startDate, endDate) {
 // look like a broken one. Override via ADS_REPORT_WAIT_MIN for backfills.
 const ADS_REPORT_WAIT_MS = (parseInt(process.env.ADS_REPORT_WAIT_MIN || '20', 10)) * 60 * 1000;
 
-async function waitForAdReport(reportId, profileId, token, maxWaitMs = ADS_REPORT_WAIT_MS) {
+async function waitForAdReport(reportId, profileId, token, maxWaitMs = ADS_REPORT_WAIT_MS, region = 'na') {
   const deadline = Date.now() + maxWaitMs;
   let attempt = 0;
   while (Date.now() < deadline) {
     // Check immediately on first pass (no sleep), then every 30s
     if (attempt > 0) await sleep(30000);
     attempt++;
-    const res = await adsReq('GET', `/reporting/reports/${reportId}`, profileId, token);
+    const res = await adsReq('GET', `/reporting/reports/${reportId}`, profileId, token, null, {}, region);
     const status = res.body?.status;
     if (attempt === 1 || attempt % 3 === 0) {
       console.log(`[Ads] Report ${reportId.slice(0,8)}… check ${attempt}: ${status}`);
@@ -232,7 +316,7 @@ async function syncAdMetrics(startDate, endDate) {
 // window for Sponsored Products, so sales7d/purchases7d are what May reconciles
 // against campaign manager; sales14d/purchases14d remain the dashboard's
 // historical convention. One report carries both — same cost, same bake time.
-async function createDailyAdReport(profileId, token, startDate, endDate) {
+async function createDailyAdReport(profileId, token, startDate, endDate, region = 'na') {
   const res = await adsReq('POST', '/reporting/reports', profileId, token, {
     name:      `SP-ASIN-DAILY-${startDate}-${endDate}-${Date.now()}`,
     startDate,
@@ -245,7 +329,7 @@ async function createDailyAdReport(profileId, token, startDate, endDate) {
       timeUnit:     'DAILY',
       format:       'GZIP_JSON',
     },
-  }, { 'Content-Type': 'application/vnd.createasyncreportrequest.v3+json' });
+  }, { 'Content-Type': 'application/vnd.createasyncreportrequest.v3+json' }, region);
 
   if (res.status === 200 && res.body.reportId) return res.body.reportId;
   if (res.status === 425) {
@@ -356,7 +440,7 @@ function brandFromCampaignName(name) {
   return CAMPAIGN_BRAND_PREFIXES[prefix] || 'unknown-brand';
 }
 
-async function createBrandAdsReport(profileId, token, adProduct, reportTypeId, startDate, endDate) {
+async function createBrandAdsReport(profileId, token, adProduct, reportTypeId, startDate, endDate, region = 'na') {
   const make = (s) => adsReq('POST', '/reporting/reports', profileId, token, {
     name: `${reportTypeId}-DAILY-${s}-${endDate}-${Date.now()}`,
     startDate: s,
@@ -369,7 +453,7 @@ async function createBrandAdsReport(profileId, token, adProduct, reportTypeId, s
       timeUnit:     'DAILY',
       format:       'GZIP_JSON',
     },
-  }, { 'Content-Type': 'application/vnd.createasyncreportrequest.v3+json' });
+  }, { 'Content-Type': 'application/vnd.createasyncreportrequest.v3+json' }, region);
 
   let res = await make(startDate);
   if (res.status === 400) {
@@ -438,6 +522,40 @@ async function pullBrandAdsDaily(startDate, endDate) {
   return merged;
 }
 
+// ── Non-NA marketplaces (UK…) ────────────────────────────────────────────────
+// One marketplace, native currency, its own region login. Returns
+// { sp: { [date]: { [asin]: {spend,sales,sales7,clicks,impressions,orders,orders7} } },
+//   sbsd: { [date]: { [brand]: { SB|SD: {spend,sales,clicks,impressions,orders} } } } | null,
+//   sbsdError }. SP failure throws; SB/SD failure is reported, not thrown.
+async function pullMarketplaceAds(code, startDate, endDate) {
+  const p = marketplaceProfiles()[code];
+  if (!p) throw new Error(`no ads profile for ${code}`);
+  const token = await getAdsToken(p.region);
+  console.log(`[Ads] ${code} daily reports ${startDate} → ${endDate}...`);
+  const spId = await createDailyAdReport(p.profileId, token, startDate, endDate, p.region);
+  const spRows = await downloadAdReport(await waitForAdReport(spId, p.profileId, token, ADS_REPORT_WAIT_MS, p.region));
+  const sp = parseDailyAdReport(spRows);
+  let sbsd = {}, sbsdError = null;
+  try {
+    for (const [kind, adProduct, reportTypeId] of [['SB', 'SPONSORED_BRANDS', 'sbCampaigns'], ['SD', 'SPONSORED_DISPLAY', 'sdCampaigns']]) {
+      const reportId = await createBrandAdsReport(p.profileId, token, adProduct, reportTypeId, startDate, endDate, p.region);
+      if (!reportId) continue;
+      const rows = await downloadAdReport(await waitForAdReport(reportId, p.profileId, token, ADS_REPORT_WAIT_MS, p.region));
+      for (const row of (rows || [])) {
+        if (!row.date) continue;
+        const e0 = { spend: Number(row.cost || 0), sales: Number(row.sales || 0), clicks: Number(row.clicks || 0), impressions: Number(row.impressions || 0), orders: Number(row.purchases || 0) };
+        if (!e0.spend && !e0.sales && !e0.clicks && !e0.impressions && !e0.orders) continue;
+        const brand = brandFromCampaignName(row.campaignName);
+        const d = sbsd[row.date] || (sbsd[row.date] = {});
+        const b = d[brand] || (d[brand] = {});
+        const e = b[kind] || (b[kind] = { spend: 0, sales: 0, clicks: 0, impressions: 0, orders: 0 });
+        for (const k of Object.keys(e0)) e[k] += e0[k];
+      }
+    }
+  } catch (e) { sbsd = null; sbsdError = e.message; console.warn(`[Ads] ${code} SB/SD pull failed: ${e.message}`); }
+  return { profile: p, sp, sbsd, sbsdError };
+}
+
 function mergeAdData(caData, usData) {
 
   // Merge into unified ASIN map, keeping CA/US spend separate
@@ -481,4 +599,7 @@ module.exports = {
   pullBrandAdsDaily, brandFromCampaignName,
   // Low-level helpers shared by adsSearchTerms.js / adsCampaigns.js
   getAdsToken, adsReq, waitForAdReport, downloadAdReport, PROFILES,
+  // Other regions (UK) + the in-app connect flow
+  marketplaceProfiles, hasAdsLogin, setStoredCredentials, pullMarketplaceAds, parseDailyAdReport,
+  authorizeUrl, exchangeCode, listProfiles, pickProfiles, adsRegionFor,
 };

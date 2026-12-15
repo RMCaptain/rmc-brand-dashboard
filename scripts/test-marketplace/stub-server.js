@@ -59,11 +59,20 @@ const T = {
     { claim_id: 'c1', date: D3, asin: 'Z1', mp_id: US, brand_id: 'zellies', currency: 'USD', amount: 3, fee_cost: 0, estimated: false },
     { claim_id: 'c1', date: d(30), asin: 'Z1', mp_id: CA, brand_id: 'zellies', currency: 'CAD', amount: 1000, fee_cost: 0, estimated: false },  // outside the range
   ] : [],
+  // UK ads — seeded only for uk-ads.test.js (STUB_UKADS=1, its own stub).
+  daily_brand_ads_mp: process.env.STUB_UKADS === '1' ? [
+    { date: D3, mp_id: UK, brand_id: 'zellies', ad_product: 'SB', currency: 'GBP', spend: 4, sales: 20, clicks: 6, impressions: 300, orders: 2 },
+    { date: d(40), mp_id: UK, brand_id: 'zellies', ad_product: 'SD', currency: 'GBP', spend: 99, sales: 99, clicks: 9, impressions: 9, orders: 9 },  // outside the range
+  ] : [],
   daily_brand_ads: [
     { date: D2, brand_id: 'acure', ad_product: 'SB', spend_cad: 6, spend_usd: 0, sales_cad: 24, sales_usd: 0, clicks: 10, impressions: 500, orders: 2 },
     { date: D3, brand_id: 'acure', ad_product: 'SD', spend_cad: 2, spend_usd: 0, sales_cad: 8,  sales_usd: 0, clicks: 4,  impressions: 300, orders: 1 },
   ],
   daily_metrics_mp: [
+    ...(process.env.STUB_UKADS === '1' ? [
+      { date: D3, asin: 'Z1', mp_id: UK, brand_id: 'zellies', currency: 'GBP', sessions: 12, page_views: 14, buy_box_pct: 100,
+        ad_spend: 5, ad_attributed_sales: 30, ad_attributed_sales_7d: 25, ad_clicks: 10, ad_impressions: 500, ad_orders: 3, ad_orders_7d: 2 },
+    ] : []),
     // Per-marketplace traffic rows (sessions / page views / Buy Box).
     { date: D1, asin: 'A1', mp_id: CA, currency: 'CAD', sessions: 50, page_views: 60, buy_box_pct: 90 },
     { date: D2, asin: 'A1', mp_id: CA, currency: 'CAD', sessions: 40, page_views: 45, buy_box_pct: 95 },

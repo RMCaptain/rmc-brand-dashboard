@@ -2,7 +2,7 @@
 -- (MARKETPLACE-EXPANSION-PLAN.md Phase 1). Data untouched — this only widens
 -- what future INSERTs may carry.
 --
--- ⚠ NOT YET RUN (2026-08-13): ALTERs on existing tables are flagged to Mike
+-- Superseded 2026-12-15: these drops now run at boot via sql/ads-uk.sql.
 -- before running, per workspace rules. Run before the first UK ads sync:
 --   node scripts/run-migration.js sql/drop-ads-profile-checks.sql
 

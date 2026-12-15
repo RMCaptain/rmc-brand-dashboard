@@ -62,7 +62,23 @@ GET  /api/promo-claims              brand promo claims (?brand=)
 POST /api/promo-claims              log a claim: brandId, name, currency, periods[{label,start,end}], lines[{mp,period,discount,fees,fx}], status
 PUT  /api/promo-claims/:id          edit / status draft|claimed|deducted (+actualAmount, invoiceRef) → re-spreads
 DELETE /api/promo-claims/:id
+GET  /api/ads/connections           Amazon Ads login status per region (admin; never returns tokens)
+GET  /api/ads/connect?region=eu     admin "Connect UK Ads" → Amazon consent → /api/ads/oauth/callback
+POST /api/ads/sync-other?windowDays= UK/non-NA ads pull now (admin, fire-and-forget)
 ```
+
+## UK ads (2026-12-15)
+UK ads run on a separate Amazon login (EU region). Connected from admin.html
+(Login with Amazon code grant; Allowed Return URL
+`https://app.rockymountainco.ca/api/ads/oauth/callback` on the Ads app's LWA
+security profile). Saved in `ads_credentials` (service-key only), loaded at
+boot into `sync/ads.js` (env `ADS_REFRESH_TOKEN_EU` / `ADS_PROFILE_UK` win if
+set). `ads.PROFILES` stays North America only (CA/US wide-table pulls use the
+NA login); UK goes through `marketplaceProfiles()` + `pullMarketplaceAds()`:
+SP per ASIN → `daily_metrics_mp` (GBP, 7d + 14d, engagement), SB/SD →
+`daily_brand_ads_mp`, search terms → `ads_search_terms` profile 'UK'. Runs
+inside the daily ads job (separate lock, failures never touch CA/US).
+`/api/ppc` returns `adsByMp` per brand/day; ppc.html shows it under All / UK.
 
 ## Sellerboard (external reference)
 Sellerboard is the source of truth for money metrics; Amazon APIs feed the

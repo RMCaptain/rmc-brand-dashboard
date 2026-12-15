@@ -9,9 +9,9 @@
  */
 
 require('dotenv').config({ path: require('path').join(__dirname, '../.env') });
-const { getAdsToken, adsReq, waitForAdReport, downloadAdReport, PROFILES } = require('./ads');
+const { getAdsToken, adsReq, waitForAdReport, downloadAdReport, PROFILES, marketplaceProfiles, hasAdsLogin } = require('./ads');
 
-async function createSearchTermReport(profileId, token, startDate, endDate) {
+async function createSearchTermReport(profileId, token, startDate, endDate, region = 'na') {
   const res = await adsReq('POST', '/reporting/reports', profileId, token, {
     name:      `SP-SEARCHTERM-${startDate}-${endDate}-${Date.now()}`,
     startDate,
@@ -28,7 +28,7 @@ async function createSearchTermReport(profileId, token, startDate, endDate) {
       timeUnit:     'SUMMARY',
       format:       'GZIP_JSON',
     },
-  }, { 'Content-Type': 'application/vnd.createasyncreportrequest.v3+json' });
+  }, { 'Content-Type': 'application/vnd.createasyncreportrequest.v3+json' }, region);
 
   if (res.status === 200 && res.body.reportId) return res.body.reportId;
   if (res.status === 425) {
@@ -81,8 +81,20 @@ async function syncSearchTerms(supabase, startDate, endDate) {
   ]);
   const [caRaw, usRaw] = await Promise.all([downloadAdReport(caUrl), downloadAdReport(usUrl)]);
 
+  const pulls = [['CA', caRaw], ['US', usRaw]];
+  // Non-North-America profiles (UK) with a connected login: own region, own
+  // token. A failure there never blocks CA/US.
+  for (const [code, p] of Object.entries(marketplaceProfiles())) {
+    if (p.region === 'na' || !hasAdsLogin(p.region)) continue;
+    try {
+      const t = await getAdsToken(p.region);
+      const id = await createSearchTermReport(p.profileId, t, startDate, endDate, p.region);
+      pulls.push([code, await downloadAdReport(await waitForAdReport(id, p.profileId, t, undefined, p.region))]);
+    } catch (e) { console.warn(`[AdsTerms] ${code}: pull failed — keeping existing rows: ${e.message}`); }
+  }
+
   const result = {};
-  for (const [profile, raw] of [['CA', caRaw], ['US', usRaw]]) {
+  for (const [profile, raw] of pulls) {
     const rows = toRows(raw, profile, startDate, endDate);
     if (rows.length === 0) {
       console.warn(`[AdsTerms] ${profile}: pull returned 0 clicked terms — keeping existing rows`);

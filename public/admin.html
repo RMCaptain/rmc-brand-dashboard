@@ -74,6 +74,19 @@
       <div id="cogsGaps" class="px-5 py-4 text-sm" style="color:var(--text-3)">Loading…</div>
     </div>
 
+    <!-- Amazon Ads logins (Mike, 2026-12-15): UK ads run on a separate Amazon
+         login. Connect sends you to Amazon to approve; the login is saved on
+         the server (never shown here) and the UK pull starts on its own. -->
+    <div class="rmc-card mt-8 overflow-hidden" id="ads">
+      <div class="px-5 py-4" style="border-bottom:1px solid var(--border)">
+        <h2 class="text-sm font-semibold text-white">Amazon Ads connections</h2>
+        <p class="text-xs mt-0.5" style="color:var(--text-3)">
+          Each Amazon Ads region needs its own login. Connect UK sends you to Amazon to sign in with the login that has the UK ad account, then back here.
+        </p>
+      </div>
+      <div id="adsConnections" class="px-5 py-4 text-sm" style="color:var(--text-3)">Loading…</div>
+    </div>
+
   </div>
 
   <!-- Add Brand Modal -->
@@ -642,6 +655,32 @@
       }
     }
     function closeImport() { document.getElementById('importModal').classList.add('hidden'); }
+
+    // ── Amazon Ads connections ──────────────────────────────────────────────
+    (async function loadAdsConnections() {
+      const el = document.getElementById('adsConnections');
+      const e = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      const qs = new URLSearchParams(location.search);
+      const flash = qs.get('ads') ? `<div class="mb-3 text-xs" style="color:${qs.get('ads') === 'connected' ? '#34d399' : '#f87171'}">${e(qs.get('msg') || '')}</div>` : '';
+      try {
+        const r = await fetch('/api/ads/connections');
+        const j = await r.json();
+        if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+        const NAME = { na: 'North America (CA, US)', eu: 'Europe (UK)' };
+        el.innerHTML = flash + j.regions.map(g => {
+          const mps = g.marketplaces.map(m => m.code).join(', ');
+          const status = g.login ? `<span style="color:#34d399">Connected</span>${g.login === 'env' ? ' (server setting)' : g.connectedBy ? ` by ${e(g.connectedBy)}` : ''}${mps ? ` · ad accounts: ${e(mps)}` : ' · <span style="color:#fbbf24">no ad account found for this region</span>'}`
+            : '<span style="color:#fbbf24">Not connected</span>';
+          const err = g.lastError ? `<div class="text-xs mt-1" style="color:#f87171">Last error: ${e(g.lastError)}</div>` : '';
+          const seen = g.login && !mps && g.seenProfiles.length ? `<div class="text-xs mt-1" style="color:var(--text-3)">This login sees: ${g.seenProfiles.map(p => e(`${p.countryCode} ${p.name || ''}`.trim())).join(', ')}</div>` : '';
+          const btn = g.connectable ? `<a class="btn-ghost text-xs" style="display:inline-block;padding:6px 12px" href="/api/ads/connect?region=${e(g.region)}">${g.login ? 'Reconnect' : 'Connect'} ${g.region === 'eu' ? 'UK' : ''} Ads</a>` : '';
+          return `<div class="flex items-start justify-between gap-4 py-2" style="border-bottom:1px solid var(--border)">
+            <div><div class="text-white text-sm">${e(NAME[g.region] || g.region)}</div><div class="text-xs mt-0.5">${status}</div>${err}${seen}</div>
+            <div class="shrink-0">${btn}</div></div>`;
+        }).join('') + `<p class="text-xs mt-3" style="color:var(--text-3)">One-time setup before connecting: in Login with Amazon (developer.amazon.com) add this to the Ads app's Allowed Return URLs: <code style="color:var(--text-2)">${e(j.redirectUri)}</code></p>`;
+        if (qs.get('ads')) document.getElementById('ads').scrollIntoView({ behavior: 'smooth' });
+      } catch (err) { el.innerHTML = flash + `<span style="color:#f87171">Could not load ads connections: ${e(err.message)}</span>`; }
+    })();
   </script>
 </body>
 </html>

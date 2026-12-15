@@ -173,6 +173,8 @@ const ADMIN_ONLY = [
   ['GET',    /^\/api\/admin\/mcp-url$/],
   ['POST',   /^\/api\/traffic\/refresh$/],
   ['POST',   /^\/api\/orders\/(repull|heal)$/],
+  ['GET',    /^\/api\/ads\/(connect|connections)$/],
+  ['POST',   /^\/api\/ads\/sync-other$/],
 ];
 app.use((req, res, next) => {
   if (!ADMIN_ONLY.some(([m, re]) => m === req.method && re.test(req.path))) return next();
@@ -3867,8 +3869,185 @@ async function _syncDailyAdSpendInner({ windowDays = 30, includeToday = true } =
   }
   if (brandAdRows) console.log(`[AdsDaily] Wrote ${brandAdRows} SB/SD (date,brand,product) rows`);
 
-  return { rowCount, brandAdRows, datesTouched: Object.keys(merged).length };
+  // UK (and any other non-North-America ads marketplace with a connected
+  // login). Separate pull, separate tables; a failure here never touches
+  // the CA/US write above.
+  const other = await syncOtherMarketplaceAds(chunks, asinBrand);
+
+  return { rowCount, brandAdRows, datesTouched: Object.keys(merged).length, other };
 }
+
+// ── Non-North-America ads (UK…) — Mike, 2026-12-15 ───────────────────────────
+// Sponsored Products per ASIN → daily_metrics_mp (native currency, full
+// engagement, 7d + 14d attribution); Sponsored Brands / Display per brand →
+// daily_brand_ads_mp. Each marketplace is independent; errors are logged and
+// returned, never thrown.
+let _otherAdsRunning = false;
+async function syncOtherMarketplaceAds(chunks, asinBrand) {
+  if (_otherAdsRunning) { console.warn('[AdsDaily] UK/other ads pull already running — skipped'); return { skipped: 'already running' }; }
+  _otherAdsRunning = true;
+  try { return await _syncOtherMarketplaceAdsInner(chunks, asinBrand); }
+  finally { _otherAdsRunning = false; }
+}
+
+// UK/other-marketplace pull on its own (first load after connecting, manual).
+async function pullOtherAdsNow(windowDays = 60) {
+  const today = pstDateStr();
+  const { brands } = await loadBrands();
+  const asinBrand = {};
+  for (const b of brands) for (const a of (b.asins || [])) asinBrand[a] = b.id;
+  return syncOtherMarketplaceAds(adsDateChunks(pstSubtractDays(today, windowDays), today), asinBrand);
+}
+
+async function _syncOtherMarketplaceAdsInner(chunks, asinBrand) {
+  const ads = require('./sync/ads');
+  const metricsMp = require('./sync/metricsMp');
+  const out = {};
+  for (const [code, p] of Object.entries(ads.marketplaceProfiles())) {
+    if (p.region === 'na') continue;
+    if (!ads.hasAdsLogin(p.region)) { out[code] = { skipped: 'no login' }; continue; }
+    const res = out[code] = { spRows: 0, sbsdRows: 0, dates: 0 };
+    try {
+      for (const [cFrom, cTo] of chunks) {
+        const pulled = await ads.pullMarketplaceAds(code, cFrom, cTo);
+        for (let d = cFrom; d <= cTo; d = pstSubtractDays(d, -1)) {
+          // Every date in a pulled window is rewritten — a day with no rows
+          // means no ad activity, and must clear any earlier restatement.
+          res.spRows += await metricsMp.replaceDay(supabase, d, 'adsMp', metricsMp.adsMpRows(d, p.mpId, p.currency, pulled.sp[d] || {}, asinBrand), `ads ${code} ${d}`, [p.mpId]);
+          res.dates++;
+          if (!pulled.sbsd) continue;
+          const rows = [];
+          for (const [brand_id, kinds] of Object.entries(pulled.sbsd[d] || {})) {
+            for (const [ad_product, e] of Object.entries(kinds)) {
+              rows.push({ date: d, mp_id: p.mpId, brand_id, ad_product, currency: p.currency,
+                spend: Math.round(e.spend * 100) / 100, sales: Math.round(e.sales * 100) / 100,
+                clicks: e.clicks, impressions: e.impressions, orders: e.orders, updated_at: new Date().toISOString() });
+            }
+          }
+          const { error: delErr } = await supabase.from('daily_brand_ads_mp').delete().eq('date', d).eq('mp_id', p.mpId);
+          if (delErr) { console.warn(`[AdsDaily] ${code} ${d} SB/SD clear failed:`, delErr.message); continue; }
+          if (rows.length) {
+            const { error } = await supabase.from('daily_brand_ads_mp').insert(rows);
+            if (error) console.warn(`[AdsDaily] ${code} ${d} SB/SD insert failed:`, error.message);
+            else res.sbsdRows += rows.length;
+          }
+        }
+        if (pulled.sbsdError) res.sbsdError = pulled.sbsdError;
+      }
+      console.log(`[AdsDaily] ${code}: ${res.spRows} SP rows, ${res.sbsdRows} SB/SD rows over ${res.dates} days`);
+      await recordAdsLoginError(p.region, null);
+    } catch (e) {
+      res.error = e.message;
+      console.warn(`[AdsDaily] ${code} ads pull failed:`, e.message);
+      await recordAdsLoginError(p.region, e.message);
+    }
+  }
+  if (Object.keys(out).length) clearRangeCache();
+  return out;
+}
+
+// ── Connect an Amazon Ads login from the admin page ──────────────────────────
+// Login with Amazon authorization-code grant. The refresh token is stored in
+// ads_credentials (service-key only) and never returned to any client.
+const adsOauthStates = new Map();   // state -> { region, email, exp }
+const ADS_CONNECT_REGIONS = ['eu'];
+function adsRedirectUri(req) {
+  let origin = null;
+  try { if (process.env.DASHBOARD_URL) origin = new URL(process.env.DASHBOARD_URL).origin; } catch {}
+  if (!origin) origin = `${req.protocol}://${req.get('host')}`;
+  return `${origin}/api/ads/oauth/callback`;
+}
+
+async function loadStoredAdsCredentials() {
+  try {
+    const { data, error } = await supabase.from('ads_credentials').select('region,refresh_token,profiles');
+    if (error) { if (!/does not exist|schema cache/i.test(error.message)) console.warn('[AdsConnect] load failed:', error.message); return; }
+    const ads = require('./sync/ads');
+    for (const r of data || []) ads.setStoredCredentials(r.region, { refreshToken: r.refresh_token, profiles: r.profiles || {} });
+    if ((data || []).length) console.log(`[AdsConnect] loaded saved ads login(s): ${(data || []).map(r => `${r.region} → ${Object.keys(r.profiles || {}).join(',') || 'no profile'}`).join('; ')}`);
+  } catch (e) { console.warn('[AdsConnect] load failed:', e.message); }
+}
+
+async function recordAdsLoginError(region, message) {
+  try { await supabase.from('ads_credentials').update({ last_error: message ? String(message).slice(0, 500) : null, updated_at: new Date().toISOString() }).eq('region', region); }
+  catch {}
+}
+
+// Manual UK/other-marketplace ads pull (fire and forget; reports bake for
+// minutes). Check /api/ads/connections lastError and the data afterwards.
+app.post('/api/ads/sync-other', (req, res) => {
+  const windowDays = Math.min(Math.max(parseInt(req.query.windowDays || '30', 10) || 30, 1), 95);
+  res.json({ status: 'started', windowDays });
+  setImmediate(() => pullOtherAdsNow(windowDays).then(r => console.log('[AdsDaily] manual UK/other pull:', JSON.stringify(r))).catch(e => console.warn('[AdsDaily] manual UK/other pull failed:', e.message)));
+});
+
+// Status per region — never includes the token.
+app.get('/api/ads/connections', async (req, res) => {
+  try {
+    const ads = require('./sync/ads');
+    const { data } = await supabase.from('ads_credentials').select('region,profiles,seen_profiles,connected_by,connected_at,last_error,updated_at');
+    const saved = Object.fromEntries((data || []).map(r => [r.region, r]));
+    const profiles = ads.marketplaceProfiles();
+    const regions = ['na', ...ADS_CONNECT_REGIONS].map(region => {
+      const envLogin = !!process.env['ADS_REFRESH_TOKEN' + (region === 'na' ? '' : '_' + region.toUpperCase())];
+      const r = saved[region];
+      return {
+        region,
+        marketplaces: Object.entries(profiles).filter(([, p]) => p.region === region).map(([code, p]) => ({ code, profileId: p.profileId })),
+        login: envLogin ? 'env' : r ? 'connected' : null,
+        connectable: ADS_CONNECT_REGIONS.includes(region),
+        connectedBy: r?.connected_by || null, connectedAt: r?.connected_at || null,
+        lastError: r?.last_error || null,
+        seenProfiles: (r?.seen_profiles || []).map(p => ({ profileId: p.profileId, countryCode: p.countryCode, name: p.name, type: p.type })),
+      };
+    });
+    res.json({ redirectUri: adsRedirectUri(req), regions });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/ads/connect', (req, res) => {
+  const region = String(req.query.region || 'eu');
+  if (!ADS_CONNECT_REGIONS.includes(region)) return res.status(400).send('region must be eu');
+  if (!process.env.ADS_CLIENT_ID || !process.env.ADS_CLIENT_SECRET) return res.status(503).send('ADS_CLIENT_ID / ADS_CLIENT_SECRET are not set on the server');
+  const state = require('crypto').randomBytes(24).toString('hex');
+  const now = Date.now();
+  for (const [k, v] of adsOauthStates) if (v.exp < now) adsOauthStates.delete(k);
+  adsOauthStates.set(state, { region, email: actorFrom(req), exp: now + 15 * 60e3 });
+  res.redirect(require('./sync/ads').authorizeUrl(region, adsRedirectUri(req), state));
+});
+
+app.get('/api/ads/oauth/callback', async (req, res) => {
+  const back = (ok, msg) => res.redirect(`/admin.html?ads=${ok ? 'connected' : 'error'}&msg=${encodeURIComponent(msg).slice(0, 600)}#ads`);
+  const st = adsOauthStates.get(String(req.query.state || ''));
+  adsOauthStates.delete(String(req.query.state || ''));
+  if (!st || st.exp < Date.now()) return back(false, 'This connect link expired or was not started from the admin page. Click Connect again.');
+  if (req.query.error) return back(false, `Amazon: ${req.query.error_description || req.query.error}`);
+  if (!req.query.code) return back(false, 'Amazon returned no authorization code.');
+  try {
+    const ads = require('./sync/ads');
+    const { refreshToken, accessToken } = await ads.exchangeCode(st.region, String(req.query.code), adsRedirectUri(req));
+    let seen = [], profiles = {}, profileError = null;
+    try {
+      const list = await ads.listProfiles(st.region, accessToken);
+      seen = list.map(p => ({ profileId: String(p.profileId), countryCode: p.countryCode, currencyCode: p.currencyCode, name: p.accountInfo?.name || null, type: p.accountInfo?.type || null }));
+      profiles = ads.pickProfiles(st.region, list);
+    } catch (e) { profileError = e.message; }
+    const row = { region: st.region, refresh_token: refreshToken, profiles, seen_profiles: seen, connected_by: st.email,
+      connected_at: new Date().toISOString(), last_error: profileError, updated_at: new Date().toISOString() };
+    const { error } = await supabase.from('ads_credentials').upsert(row, { onConflict: 'region' });
+    if (error) throw new Error(`saving the login failed: ${error.message}`);
+    ads.setStoredCredentials(st.region, { refreshToken, profiles });
+    console.log(`[AdsConnect] ${st.region} login connected by ${st.email}: profiles ${JSON.stringify(profiles)} (saw ${seen.length})`);
+    const codes = Object.keys(profiles);
+    if (!codes.length) return back(false, `Connected, but this login sees no UK seller ad account (it sees: ${seen.map(p => `${p.countryCode} ${p.name || ''}`.trim()).join(', ') || 'none'}). Sign in with the login that has the UK ad account.`);
+    // First pull in the background: last 60 days.
+    setImmediate(() => pullOtherAdsNow(60).then(r => console.log('[AdsConnect] first pull done:', JSON.stringify(r))).catch(e => console.warn('[AdsConnect] first pull failed:', e.message)));
+    back(true, `Connected ${codes.join(', ')} ads. The first 60 days are loading now (about 15-30 minutes).`);
+  } catch (e) {
+    console.warn('[AdsConnect] callback failed:', e.message);
+    back(false, e.message);
+  }
+});
 
 // Manual trigger. The window is chunked internally (see syncDailyAdSpend), so
 // it's bounded only by Amazon's ~95-day report retention, not the 31-day range
@@ -6541,7 +6720,65 @@ app.get('/api/ppc', async (req, res) => {
       if (!data || data.length < 1000) break;
     }
 
+    // Ads on marketplaces outside the CA/US wide tables (UK…), native
+    // currency: SP from daily_metrics_mp (7d attribution, matching the
+    // CA/US columns above), SB/SD from daily_brand_ads_mp.
+    //   brand.adsByMp[code] = { currency, sp, sb, sd }  (each {spend,sales,clicks,impressions,orders})
+    //   day.adsByMp[code]   = { currency, spend, sales, clicks, orders }
+    const MPreg = require('./sync/marketplaces');
+    const wideMps = new Set(['CA', 'US']);
+    const otherMpIds = MPreg.all().filter(m => !wideMps.has(m.code) && m.adsProfileEnv).map(m => m.id);
+    const mpAds = (b, code, currency, kind) => {
+      const m = (b.adsByMp = b.adsByMp || {})[code] || (b.adsByMp[code] = { currency, sp: zeroMp(), sb: zeroMp(), sd: zeroMp() });
+      return m[kind];
+    };
+    const zeroMp = () => ({ spend: 0, sales: 0, clicks: 0, impressions: 0, orders: 0 });
+    const dayMp = (date, code, currency) => { const d = dayAt(date); const e = (d.adsByMp = d.adsByMp || {}); return e[code] || (e[code] = { currency, spend: 0, sales: 0, clicks: 0, orders: 0 }); };
+    if (otherMpIds.length) {
+      try {
+        for (let off = 0; ; off += 1000) {
+          const { data, error } = await scope(supabase.from('daily_metrics_mp')
+            .select('date,asin,brand_id,mp_id,currency,ad_spend,ad_attributed_sales,ad_attributed_sales_7d,ad_clicks,ad_impressions,ad_orders,ad_orders_7d')
+            .in('mp_id', otherMpIds).gte('date', from).lte('date', to)
+            .or('ad_spend.gt.0,ad_clicks.gt.0,ad_attributed_sales.gt.0')
+            .order('date').order('asin').order('mp_id').range(off, off + 999));
+          if (error) throw new Error(error.message);
+          for (const r of (data || [])) {
+            const code = MPcode(r.mp_id) || r.mp_id;
+            const e = mpAds(brandAt(r.brand_id || 'unknown-brand'), code, r.currency, 'sp');
+            const sales = Number(r.ad_attributed_sales_7d ?? r.ad_attributed_sales ?? 0);
+            const orders = Number(r.ad_orders_7d ?? r.ad_orders ?? 0);
+            e.spend += Number(r.ad_spend || 0); e.sales += sales; e.clicks += Number(r.ad_clicks || 0);
+            e.impressions += Number(r.ad_impressions || 0); e.orders += orders;
+            const d = dayMp(r.date, code, r.currency);
+            d.spend += Number(r.ad_spend || 0); d.sales += sales; d.clicks += Number(r.ad_clicks || 0); d.orders += orders;
+          }
+          if (!data || data.length < 1000) break;
+        }
+        for (let off = 0; ; off += 1000) {
+          const { data, error } = await scope(supabase.from('daily_brand_ads_mp')
+            .select('date,brand_id,mp_id,currency,ad_product,spend,sales,clicks,impressions,orders')
+            .gte('date', from).lte('date', to)
+            .order('date').order('brand_id').order('mp_id').order('ad_product').range(off, off + 999));
+          if (error) throw new Error(error.message);
+          for (const r of (data || [])) {
+            const kind = r.ad_product === 'SB' ? 'sb' : r.ad_product === 'SD' ? 'sd' : null;
+            if (!kind) continue;
+            const code = MPcode(r.mp_id) || r.mp_id;
+            const e = mpAds(brandAt(r.brand_id || 'unknown-brand'), code, r.currency, kind);
+            for (const k of ['spend', 'sales', 'clicks', 'impressions', 'orders']) e[k] += Number(r[k] || 0);
+            const d = dayMp(r.date, code, r.currency);
+            d.spend += Number(r.spend || 0); d.sales += Number(r.sales || 0); d.clicks += Number(r.clicks || 0); d.orders += Number(r.orders || 0);
+          }
+          if (!data || data.length < 1000) break;
+        }
+      } catch (e) {
+        if (!/does not exist|schema cache|ad_attributed_sales_7d|ad_orders_7d/i.test(e.message)) console.warn('[ppc] non-CA/US ads read failed:', e.message);
+      }
+    }
+
     for (const b of Object.values(brandMap)) {
+      for (const m of Object.values(b.adsByMp || {})) for (const k of ['sp', 'sb', 'sd']) { m[k].spend = r2(m[k].spend); m[k].sales = r2(m[k].sales); }
       for (const slot of ['sp', 'sb', 'sd']) for (const k of ['spendCad', 'spendUsd', 'salesCad', 'salesUsd']) b[slot][k] = r2(b[slot][k]);
       b.revCad = r2(b.revCad); b.revUsd = r2(b.revUsd);
       for (const e of Object.values(b.revByMp || {})) e.sales = r2(e.sales);
@@ -6549,6 +6786,7 @@ app.get('/api/ppc', async (req, res) => {
     const daily = Object.values(dailyMap).sort((a, b) => a.date < b.date ? -1 : 1)
       .map(d => {
         for (const e of Object.values(d.revByMp || {})) e.sales = r2(e.sales);
+        for (const e of Object.values(d.adsByMp || {})) { e.spend = r2(e.spend); e.sales = r2(e.sales); }
         return { ...d, spendCad: r2(d.spendCad), spendUsd: r2(d.spendUsd), salesCad: r2(d.salesCad), salesUsd: r2(d.salesUsd), revCad: r2(d.revCad), revUsd: r2(d.revUsd) };
       });
 
@@ -7863,7 +8101,7 @@ app.post('/api/bulk-update', async (req, res) => {
 // standing scripts/run-migration.js flow still covers everything else. Only
 // migrations listed here run, and each MUST be safe to re-run on every boot
 // (CREATE TABLE / CREATE INDEX IF NOT EXISTS only — no data rewrites).
-const BOOT_MIGRATIONS = ['sql/daily-fees-asin.sql', 'sql/fx-rates.sql', 'sql/sellerboard-daily.sql', 'sql/metric-reconciliation.sql', 'sql/perf-indexes.sql', 'sql/promo-credits.sql', 'sql/promo-claims.sql', 'sql/enable-rls.sql', 'sql/sellerboard-fee-detail.sql', 'sql/inventory-reserved-detail.sql'];
+const BOOT_MIGRATIONS = ['sql/daily-fees-asin.sql', 'sql/fx-rates.sql', 'sql/sellerboard-daily.sql', 'sql/metric-reconciliation.sql', 'sql/perf-indexes.sql', 'sql/promo-credits.sql', 'sql/promo-claims.sql', 'sql/enable-rls.sql', 'sql/sellerboard-fee-detail.sql', 'sql/inventory-reserved-detail.sql', 'sql/ads-uk.sql'];
 async function ensureBootMigrations() {
   if (!process.env.DATABASE_URL) {
     console.log('[BootMigrate] DATABASE_URL not set — skipped (use scripts/run-migration.js)');
@@ -8078,7 +8316,7 @@ async function repairOrphanBrandIds() {
 
 app.listen(PORT, () => {
   console.log(`RMC Brand Dashboard → http://localhost:${PORT}`);
-  ensureBootMigrations().then(() => applySellerboardBackfill());
+  ensureBootMigrations().then(() => applySellerboardBackfill()).then(() => loadStoredAdsCredentials());
   applyBootAsinMappings().then(() => repairOrphanBrandIds());
   // Warm the Puppeteer Chrome install at boot: Render doesn't persist the
   // browser from build to runtime, so without this the FIRST PDF after every

@@ -55,6 +55,9 @@ async function upsertMpRows(supabase, rows, tag) {
 const DAY_COLUMN_GROUPS = {
   orders:  { units: 0, revenue: 0 },
   ads:     { ad_spend: 0, ad_attributed_sales: 0 },
+  // Full ads columns for single-marketplace writers (UK…): engagement is not
+  // blended across profiles there, so it is written and zeroed per marketplace.
+  adsMp:   { ad_spend: 0, ad_attributed_sales: 0, ad_attributed_sales_7d: 0, ad_clicks: 0, ad_impressions: 0, ad_orders: 0, ad_orders_7d: 0 },
   refunds: { refunded_units: 0, refund_amount: 0, refund_count: 0 },
   // Traffic: an ASIN absent from a day's S&T report genuinely had 0 sessions,
   // but buy box % has no zero — absence means "no data", so it zeroes to NULL.
@@ -164,4 +167,18 @@ function trafficRows(date, stByMp, asinBrand) {
   return rows;
 }
 
-module.exports = { MP_CA, MP_US, upsertMpRows, replaceDay, ordersRows, adsRows, refundRows, trafficRows };
+// One non-NA ads marketplace, native currency: parseDailyAdReport shape
+// ({ asin: {spend,sales,sales7,clicks,impressions,orders,orders7} }) → rows.
+function adsMpRows(date, mpId, currency, asins, asinBrand) {
+  const rows = [];
+  const m2 = v => Math.round((Number(v) || 0) * 100) / 100;
+  for (const [asin, d] of Object.entries(asins || {})) {
+    const row = { date, asin, mp_id: mpId, currency, brand_id: asinBrand[asin] || 'unknown-brand',
+      ad_spend: m2(d.spend), ad_attributed_sales: m2(d.sales), ad_attributed_sales_7d: m2(d.sales7),
+      ad_clicks: num(d.clicks), ad_impressions: num(d.impressions), ad_orders: num(d.orders), ad_orders_7d: num(d.orders7) };
+    if (row.ad_spend || row.ad_attributed_sales || row.ad_attributed_sales_7d || row.ad_clicks || row.ad_impressions || row.ad_orders) rows.push(row);
+  }
+  return rows;
+}
+
+module.exports = { MP_CA, MP_US, upsertMpRows, replaceDay, ordersRows, adsRows, adsMpRows, refundRows, trafficRows };
