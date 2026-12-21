@@ -116,10 +116,16 @@ function makeBuilder(table) {
     range(a, z) { rangeArg = [a, z]; return b; }, single() { single = true; return b; }, maybeSingle() { maybe = true; return b; },
     upsert() { return { select: () => Promise.resolve({ data: [], error: null }), then: res => res({ data: [], error: null }) }; },
     insert() { return { select: () => Promise.resolve({ data: [], error: null }), then: res => res({ data: [], error: null }) }; },
-    update() { return b; }, delete() { return b; },
+    update(vals) { b._isUpdate = true; b._vals = vals; return b; }, delete() { return b; },
     then(resolve) {
       // STUB_SB_FAIL=1: Sellerboard reads fail like a schema-cache reload.
       if (process.env.STUB_SB_FAIL === '1' && table === 'sellerboard_daily') return resolve({ data: null, error: { message: 'Could not query the database for the schema cache. Retrying.' } });
+      // STUB_BRANDS_TIMEOUT=N: the first N brands writes carrying the marker
+      // 'stub-timeout-marker' fail like a statement timeout.
+      if (b._isUpdate && table === 'brands' && JSON.stringify(b._vals || {}).includes('stub-timeout-marker') && Number(process.env.STUB_BRANDS_TIMEOUT || 0) > (globalThis.__brandsTimeouts || 0)) {
+        globalThis.__brandsTimeouts = (globalThis.__brandsTimeouts || 0) + 1;
+        return resolve({ data: null, error: { message: 'canceling statement due to statement timeout' } });
+      }
       let out = rows.filter(r => filters.every(f => f(r)));
       for (const [col, asc] of orders.reverse()) out = [...out].sort((p, q) => (p[col] < q[col] ? -1 : p[col] > q[col] ? 1 : 0) * (asc ? 1 : -1));
       if (rangeArg) out = out.slice(rangeArg[0], rangeArg[1] + 1);

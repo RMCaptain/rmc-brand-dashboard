@@ -287,13 +287,25 @@ async function mutateBrands(mutator, { retries = 3, tag = 'mutateBrands' } = {})
 // Returns true on success, false when the blob changed since this payload
 // was loaded (optimistic-lock conflict — caller decides: mutateBrands
 // replays; legacy callers without _rev keep last-write-wins).
+// A statement timeout on the ~3.5 MB row is transient (weekly audit
+// 2026-12-21: an ASIN mapping failed once, then saved on the retry), so it is
+// retried. Safe: a cancelled statement rolls back, and if one did commit, the
+// _rev check below finds updated_at moved and returns false (mutateBrands
+// replays the mutation) instead of writing twice.
+const BRANDS_SAVE_TRANSIENT = /statement timeout|canceling statement|schema cache|fetch failed|ECONNRESET|socket hang up/i;
 async function saveBrands(payload) {
-  let q = supabase
-    .from('brands')
-    .update({ data: payload, updated_at: new Date().toISOString() })
-    .eq('id', 'main');
-  if (payload._rev) q = q.eq('updated_at', payload._rev);
-  const { data, error } = await q.select('updated_at');
+  let data, error;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    let q = supabase
+      .from('brands')
+      .update({ data: payload, updated_at: new Date().toISOString() })
+      .eq('id', 'main');
+    if (payload._rev) q = q.eq('updated_at', payload._rev);
+    ({ data, error } = await q.select('updated_at'));
+    if (!error || !BRANDS_SAVE_TRANSIENT.test(error.message) || attempt === 3) break;
+    console.warn(`[saveBrands] transient write failure (attempt ${attempt}/3): ${error.message} — retrying`);
+    await new Promise(r => setTimeout(r, attempt * 3000));
+  }
   if (error) throw new Error(`saveBrands: ${error.message}`);
   if (payload._rev && (!data || !data.length)) return false;
   if (data?.[0]?.updated_at) Object.defineProperty(payload, '_rev', { value: data[0].updated_at, enumerable: false, configurable: true });

@@ -61,3 +61,32 @@ day now 0.95-1.00 of Sellerboard on the ASINs SB lists (Nov 30 onward exact);
 remaining US gaps are ASINs SB lists with 0 sessions.
 
 Preset rows: 0.64-0.79 MB each, all rebuilt after lastSync.
+
+## 2026-12-21 (Sun Dec 20 PST)
+
+Speed (prod, gzip, seconds; cold = right after a Sellerboard ingest cleared the range cache):
+
+| Probe | Cold | Warm |
+|---|---|---|
+| /api/brands?preset=last30d | 0.90 | 0.88 |
+| /api/preset-metrics | 0.47 | 0.79 |
+| /api/metrics last month (Nov) | 6.97 | 0.18 |
+| /api/metrics 1 year | 191.1 under audit load; 102.4 quiet | 0.36 |
+| brand page → period cards with money | 8.1 | |
+| dashboard → non-zero cards | 1.8 | |
+| PPC page (networkidle) | 10.3 | |
+| brand report page (networkidle) | 17.6 | |
+| PDF export, real UI click → download | 4.3 | |
+
+Accuracy: last7d + MTD zellies / kidstar / acure / trimax / supreme =
+Sellerboard exactly (units, sales, net, every marketplace) except Zellies CA
+MTD net -$2.83 = two bundles mapped this audit (SB rows re-tag on next ingest).
+Amazon units = Sellerboard exactly Dec 11-19 CA/US. Sessions = Sellerboard
+exactly on every SB-listed ASIN Dec 11-18 (S&T range fix holding).
+Sellerboard RMC feed delivered Dec 19 late (missing at the 12:45 UTC ingest,
+present at 02:50 UTC). WMCA feed configured but always "not ready" (0 rows).
+
+UK ads: daily since connect, app = Sellerboard / 1.20 (UK VAT) every day.
+
+Brands blob 3.54 MB; one save hit a statement timeout → retry added.
+Preset rows 0.61-0.79 MB, all rebuilt after lastSync.
