@@ -52,6 +52,7 @@ function run(label, file, args = []) {
     ['UK ads helpers + /api/ppc adsByMp', 'uk-ads.test.js'],
     ['brands save retries a transient timeout', 'brands-save-retry.test.js'],
     ['long ranges scan in date windows', 'range-windows.test.js'],
+    ['stub never posts to Slack', 'stub-no-slack.test.js'],
     ['degraded build never cached', 'degraded-build.test.js'],
     ['preset store + save gate', 'preset-store.test.js'],
   ]) if (!run(label, path.join(DIR, file))) failures++;

@@ -143,6 +143,14 @@ require.cache[sbPath] = { id: sbPath, filename: sbPath, loaded: true, exports: {
 process.env.SUPABASE_URL = 'https://stub.supabase.co'; process.env.SUPABASE_SERVICE_KEY = 'stub';
 process.env.SYNC_ENABLED = 'false'; process.env.PORT = process.env.PORT || '3632';
 delete process.env.AUTH_USERNAME; delete process.env.AUTH_PASSWORD; delete process.env.GOOGLE_CLIENT_ID; delete process.env.NODE_ENV;
+// No real outbound side effects from a stub (2026-12-28: stubs inherited the
+// container's SLACK_WEBHOOK_URL, the boot preset watchdog saw the stub's
+// placeholder presets as broken and posted "Dashboard period numbers could
+// not be rebuilt" to the live Slack channel on every test run). Strip every
+// credential, webhook and live-data feed before server.js loads.
+for (const k of Object.keys(process.env)) {
+  if (/^(SLACK_|SELLERBOARD_FEED|SP_API_|ADS_|GOOGLE_SERVICE_ACCOUNT|MCP_TOKEN|DATABASE_URL|DASHBOARD_URL)/.test(k)) delete process.env[k];
+}
 process.chdir(ROOT);
 require(ROOT + '/server.js');
 module.exports = { D1, D2, D3 };
