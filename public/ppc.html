@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/style.css" />
   <script src="/vendor/chart.umd.js"></script>
   <script src="/mobile-nav.js" defer></script>
+  <script src="/sticky-thead.js" defer></script>
   <script src="/mp-scope.js"></script>
 </head>
 <body class="min-h-screen">
@@ -108,7 +109,7 @@
         </div>
       </div>
       <div class="overflow-x-auto">
-        <table class="w-full text-xs" id="ppcTable">
+        <table class="w-full text-xs" id="ppcTable" data-sticky-head>
           <thead id="ppcThead"></thead>
           <tbody id="ppcTbody"></tbody>
         </table>
