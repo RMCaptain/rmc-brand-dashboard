@@ -402,6 +402,11 @@
           : np == null ? ''
           : agg.exact ? 'Net profit (exact)'
           : 'Estimated from components (COGS, fees, ads, refunds)';
+        // Ad spend + spend % (= TACOS: ad spend ÷ revenue), same aggregate as
+        // the dashboard tiles' "Adv. cost" / TACOS — scoped + FX-converted.
+        const adSpend = agg ? (agg.adSpend || 0) : null;
+        const adStr = adSpend == null ? '—' : MpScope.fmt(adSpend);
+        const spendPct = (adSpend != null && agg.sales > 0) ? (adSpend / agg.sales * 100).toFixed(1) + '%' : '—';
         const retUnits = agg ? (agg.refundUnits || 0) : null;
         const retPct = (retUnits != null && agg.units > 0) ? (retUnits / agg.units * 100).toFixed(1) + '%' : '—';
         // Traffic + S&S follow the marketplace picker (2026-10-23).
@@ -433,6 +438,8 @@
                 <div><p class="text-xs mb-0.5" style="color:var(--text-3)">Units Sold</p><p class="text-lg font-bold" style="color:var(--text)">${(m.byMp ? (MpScope.sumMp(m.byMp, 'units') || 0) : (m.units || 0)).toLocaleString()}</p></div>
                 <div><p class="text-xs mb-0.5" style="color:var(--text-3)">Profit</p><p class="text-lg font-bold" style="color:${npColor}"${npTitle ? ` title="${npTitle}"` : ''}>${npStr}</p></div>
                 <div><p class="text-xs mb-0.5" style="color:var(--text-3)">Margin</p><p class="text-lg font-bold" style="color:${npColor}"${npTitle ? ` title="${npTitle}"` : ''}>${marginStr}</p></div>
+                <div><p class="text-xs mb-0.5" style="color:var(--text-3)">Ad Spend</p><p class="text-lg font-bold" style="color:${adSpend > 0 ? '#f87171' : 'var(--text)'}" title="Ad spend in this period (same figure as the dashboard's Adv. cost)">${adStr}</p></div>
+                <div><p class="text-xs mb-0.5" style="color:var(--text-3)">Spend %</p><p class="text-lg font-bold" style="color:var(--text)" title="Ad spend ÷ revenue (TACOS)">${spendPct}</p></div>
                 <div><p class="text-xs mb-0.5" style="color:var(--text-3)">Returns</p><p class="text-lg font-bold" style="color:var(--text)" title="Refunded units in this period">${retUnits != null ? retUnits.toLocaleString() : '—'}</p></div>
                 <div><p class="text-xs mb-0.5" style="color:var(--text-3)">Return Rate</p><p class="text-lg font-bold" style="color:var(--text)" title="Refunded units ÷ units sold">${retPct}</p></div>
                 <div><p class="text-xs mb-0.5" style="color:var(--text-3)">Sessions</p><p class="text-lg font-bold" style="color:var(--text)">${trf.sessions != null ? trf.sessions.toLocaleString() : '—'}</p></div>
