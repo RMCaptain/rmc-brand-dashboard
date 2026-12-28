@@ -404,7 +404,10 @@
           : 'Estimated from components (COGS, fees, ads, refunds)';
         // Ad spend + spend % (= TACOS: ad spend ÷ revenue), same aggregate as
         // the dashboard tiles' "Adv. cost" / TACOS — scoped + FX-converted.
-        const adSpend = agg ? (agg.adSpend || 0) : null;
+        // No slice carrying adSpend at all (Today: Amazon posts ad spend hours
+        // late) = unknown, shown as —, never a misleading $0.
+        const hasAd = m?.byMp ? Object.values(m.byMp).some(sl => sl && sl.adSpend != null) : m?.adSpend != null;
+        const adSpend = agg && hasAd ? (agg.adSpend || 0) : null;
         const adStr = adSpend == null ? '—' : MpScope.fmt(adSpend);
         const spendPct = (adSpend != null && agg.sales > 0) ? (adSpend / agg.sales * 100).toFixed(1) + '%' : '—';
         const retUnits = agg ? (agg.refundUnits || 0) : null;
