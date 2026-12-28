@@ -2667,10 +2667,10 @@ async function fetchFeesByAsin(fromDate, toDate) {
   try {
     // Ordered paging (unordered .range() shreds across pages under load),
     // wave-parallel via pagedScan.
-    await pagedScan(
-      (lo, hi) => supabase.from('daily_fees_asin')
+    await pagedScanByDate(fromDate, toDate,
+      (wFrom, wTo, lo, hi) => supabase.from('daily_fees_asin')
         .select('date,asin,mp_id,currency,fees,refund_amount,refund_fees')
-        .gte('date', fromDate).lte('date', toDate)
+        .gte('date', wFrom).lte('date', wTo)
         .order('date', { ascending: true }).order('asin', { ascending: true }).order('mp_id', { ascending: true })
         .range(lo, hi),
       data => {
@@ -2704,10 +2704,10 @@ async function fetchFeesByAsin(fromDate, toDate) {
 async function fetchSellerboardRows(fromDate, toDate) {
   const rows = [];
   try {
-    await pagedScan(
-      (lo, hi) => supabase.from('sellerboard_daily')
+    await pagedScanByDate(fromDate, toDate,
+      (wFrom, wTo, lo, hi) => supabase.from('sellerboard_daily')
         .select('date,mp_id,asin,sku,units,sales,ad_spend,refunds,refund_amount,amazon_fees,net_profit,promo_value,product_costs,sessions,sellable_returns_pct')
-        .gte('date', fromDate).lte('date', toDate)
+        .gte('date', wFrom).lte('date', wTo)
         .order('date', { ascending: true }).order('mp_id', { ascending: true }).order('sku', { ascending: true })
         .range(lo, hi),
       data => { rows.push(...data); },
@@ -4507,6 +4507,31 @@ async function pagedScan(makeQuery, onPage, { maxRows = 300000, label = 'scan' }
   }
 }
 
+// Date-windowed pagedScan (weekly audit 2026-12-28): OFFSET paging walks every
+// earlier row, so deep pages of a long range got slow — sellerboard_daily at
+// offset 50,000 took 6.9 s (1.1 s a week before), ten of them in parallel hit
+// the statement timeout, the 1-year build came back degraded (uncached) and
+// cold builds ran 175-184 s. Splitting [from, to] into windows keeps every
+// offset shallow. Windows run in date order, one after another, so rows still
+// arrive in (date, …) order; a range within one window is exactly pagedScan.
+// makeQuery(wFrom, wTo, lo, hi) must filter on the window, not the full range.
+const SCAN_WINDOW_DAYS = 31;
+function dateWindows(from, to, days = SCAN_WINDOW_DAYS) {
+  const out = [];
+  for (let s = from; s <= to; ) {
+    let e = pstSubtractDays(s, -(days - 1));
+    if (e > to) e = to;
+    out.push([s, e]);
+    s = pstSubtractDays(e, -1);
+  }
+  return out;
+}
+async function pagedScanByDate(from, to, makeQuery, onPage, opts = {}) {
+  for (const [wFrom, wTo] of dateWindows(from, to, opts.windowDays)) {
+    await pagedScan((lo, hi) => makeQuery(wFrom, wTo, lo, hi), onPage, { ...opts, label: `${opts.label || 'scan'} ${wFrom}..${wTo}` });
+  }
+}
+
 // In-flight dedupe: with no dedupe, every impatient reload of a slow range
 // started ANOTHER full build of the same range — on a half-CPU box the
 // duplicates piled up until the whole app crawled. Identical concurrent
@@ -4605,12 +4630,12 @@ async function buildBrandMetricsForRangeCore(from, to, presetKey = null) {
     const rows = [];                // wide daily_metrics rows (resolver + per-ASIN aggregation)
     const trafficByAsin = {};       // asin → mp_id → { sessions, anySess, pageViews, bbSum, bbCount }
 
-    const wideScan = pagedScan(
-      (lo, hi) => supabase
+    const wideScan = pagedScanByDate(from, to,
+      (wFrom, wTo, lo, hi) => supabase
         .from('daily_metrics')
         .select(DM_RANGE_COLS)
-        .gte('date', from)
-        .lte('date', to)
+        .gte('date', wFrom)
+        .lte('date', wTo)
         // Secondary order on asin: date-only ordering is unstable within a
         // day, and an unstable sort shreds rows across .range() pages.
         .order('date', { ascending: true }).order('asin', { ascending: true })
@@ -4627,11 +4652,11 @@ async function buildBrandMetricsForRangeCore(from, to, presetKey = null) {
     // and the blended wide-row figures below remain the all-marketplaces view.
     // Aggregated per page, never buffered; a failure degrades to blended
     // traffic (same behavior as the old inline loop).
-    const trafficScan = pagedScan(
-      (lo, hi) => supabase
+    const trafficScan = pagedScanByDate(from, to,
+      (wFrom, wTo, lo, hi) => supabase
         .from('daily_metrics_mp')
         .select('date,asin,mp_id,sessions,page_views,buy_box_pct')
-        .gte('date', from).lte('date', to)
+        .gte('date', wFrom).lte('date', wTo)
         .or('sessions.not.is.null,page_views.not.is.null,buy_box_pct.not.is.null')
         .order('date', { ascending: true }).order('asin', { ascending: true }).order('mp_id', { ascending: true })
         .range(lo, hi),

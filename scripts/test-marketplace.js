@@ -51,6 +51,7 @@ function run(label, file, args = []) {
     ['preset readers go through presetStore', 'preset-readers.test.js'],
     ['UK ads helpers + /api/ppc adsByMp', 'uk-ads.test.js'],
     ['brands save retries a transient timeout', 'brands-save-retry.test.js'],
+    ['long ranges scan in date windows', 'range-windows.test.js'],
     ['degraded build never cached', 'degraded-build.test.js'],
     ['preset store + save gate', 'preset-store.test.js'],
   ]) if (!run(label, path.join(DIR, file))) failures++;
