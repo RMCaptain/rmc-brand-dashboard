@@ -90,3 +90,29 @@ UK ads: daily since connect, app = Sellerboard / 1.20 (UK VAT) every day.
 
 Brands blob 3.54 MB; one save hit a statement timeout → retry added.
 Preset rows 0.61-0.79 MB, all rebuilt after lastSync.
+
+## 2026-12-28 (Sun Dec 27 PST)
+
+Speed (prod, gzip, seconds) — before → after 99e379b (date-windowed range scans):
+
+| Probe | Cold before | Cold after | Warm after |
+|---|---|---|---|
+| /api/brands?preset=last30d | 2.53 | 2.90 | 0.78 |
+| /api/preset-metrics | 0.64 | 0.52 | 0.56 |
+| /api/metrics last month (Nov) | 13.52 | 7.44 | 0.20 |
+| /api/metrics 1 year | 175-184 (warm repeat 104: degraded, uncached) | 115-143 | 0.78 |
+| brand page → period cards with money | 15.4 | 8.6 | |
+| dashboard → non-zero cards | 1.3 | 1.3 | |
+| PPC page (networkidle) | 9.8 | 10.8 | |
+| brand report page (networkidle) | 15.3 | 14.1 | |
+| PDF export, real UI click → download | 5.4 | 2.8 | |
+
+Root cause: sellerboard_daily page at offset 50,000 took 6.9 s (1.1 s on
+2026-12-14); ten in parallel hit the statement timeout → degraded build.
+After the fix the 1-year payload is identical on all 829 fingerprinted
+numbers (before vs after).
+
+Accuracy: last7d + MTD zellies / kidstar / acure / trimax / supreme =
+Sellerboard exactly. Amazon units = SB exactly Dec 18-26 CA/US. Sessions = SB
+exactly Dec 17-25 CA/US/UK. Presets yesterday / MTD / last month = SB to the
+cent per marketplace. UK ad spend near zero since Dec 22 (app and SB agree).
