@@ -6680,82 +6680,80 @@ app.get('/api/ppc', async (req, res) => {
     const brandMap = {};
     const brandAt = id => brandMap[id] || (brandMap[id] = { brandId: id, sp: zero(), sb: zero(), sd: zero(), revCad: 0, revUsd: 0, ppcUnits: 0 });
 
-    // SP + total revenue (paginated — a 30d account window is >1 page)
-    for (let off = 0; ; off += 1000) {
-      const { data, error } = await scope(supabase.from('daily_metrics')
-        .select('date,brand_id,spend_cad,spend_usd,attributed_sales_cad,attributed_sales_usd,attributed_sales_7d_cad,attributed_sales_7d_usd,ad_clicks,ad_impressions,ad_orders,ad_orders_7d,revenue_cad,revenue_usd')
-        .gte('date', from).lte('date', to)
-        .order('date').order('asin').range(off, off + 999));
-      if (error) throw new Error(`daily_metrics read failed: ${error.message}`);
-      for (const r of (data || [])) {
-        const b = brandAt(r.brand_id || 'unknown-brand');
-        const sCad = Number(r.spend_cad || 0), sUsd = Number(r.spend_usd || 0);
-        const aCad = Number(r.attributed_sales_7d_cad ?? r.attributed_sales_cad ?? 0);
-        const aUsd = Number(r.attributed_sales_7d_usd ?? r.attributed_sales_usd ?? 0);
-        b.sp.spendCad += sCad; b.sp.spendUsd += sUsd;
-        b.sp.salesCad += aCad; b.sp.salesUsd += aUsd;
-        b.sp.clicks += Number(r.ad_clicks || 0);
-        b.sp.impressions += Number(r.ad_impressions || 0);
-        b.sp.orders += Number(r.ad_orders_7d ?? r.ad_orders ?? 0);
-        b.revCad += Number(r.revenue_cad || 0); b.revUsd += Number(r.revenue_usd || 0);
-        const d = dayAt(r.date);
-        d.spendCad += sCad; d.spendUsd += sUsd; d.salesCad += aCad; d.salesUsd += aUsd;
-        d.revCad += Number(r.revenue_cad || 0); d.revUsd += Number(r.revenue_usd || 0);   // daily TACOS base
-        d.clicks += Number(r.ad_clicks || 0); d.orders += Number(r.ad_orders_7d ?? r.ad_orders ?? 0);
-      }
-      if (!data || data.length < 1000) break;
-    }
-
-    // SB + SD
-    for (let off = 0; ; off += 1000) {
-      const { data, error } = await scope(supabase.from('daily_brand_ads')
-        .select('date,brand_id,ad_product,spend_cad,spend_usd,sales_cad,sales_usd,clicks,impressions,orders')
-        .gte('date', from).lte('date', to)
-        .order('date').order('brand_id').range(off, off + 999));
-      if (error) throw new Error(`daily_brand_ads read failed: ${error.message}`);
-      for (const r of (data || [])) {
-        const slot = r.ad_product === 'SB' ? 'sb' : r.ad_product === 'SD' ? 'sd' : null;
-        if (!slot) continue;
-        const e = brandAt(r.brand_id || 'unknown-brand')[slot];
-        e.spendCad += Number(r.spend_cad || 0); e.spendUsd += Number(r.spend_usd || 0);
-        e.salesCad += Number(r.sales_cad || 0); e.salesUsd += Number(r.sales_usd || 0);
-        e.clicks += Number(r.clicks || 0); e.impressions += Number(r.impressions || 0); e.orders += Number(r.orders || 0);
-        const d = dayAt(r.date);
-        d.spendCad += Number(r.spend_cad || 0); d.spendUsd += Number(r.spend_usd || 0);
-        d.salesCad += Number(r.sales_cad || 0); d.salesUsd += Number(r.sales_usd || 0);
-        d.clicks += Number(r.clicks || 0); d.orders += Number(r.orders || 0);
-      }
-      if (!data || data.length < 1000) break;
-    }
-
-    // PPC units (Sellerboard attribution — labeled as such in the UI), plus
-    // per-marketplace revenue for marketplaces OUTSIDE the CA/US ads
-    // profiles (UK, Walmart…): they run no Amazon Ads, but their total
-    // sales still belong on the PPC page with true zeros for ad metrics
-    // (Mike, 2026-10-28). Sellerboard is their revenue source.
+    // Reads run in parallel, each in date windows with wave-parallel pages
+    // (pagedScanByDate) — they used to be three back-to-back sequential
+    // page loops (Dec 2026: 6 s for a month, 15 s for a quarter). Every scan
+    // is ordered on its full primary key so offset pages never shift
+    // (sellerboard_daily was ordered date,sku — one SKU can sit in two
+    // marketplaces a day; daily_brand_ads date,brand_id — SB and SD rows).
     const MPcode = require('./sync/marketplaces').codeOf;
-    for (let off = 0; ; off += 1000) {
-      const { data, error } = await scope(supabase.from('sellerboard_daily')
+    await Promise.all([
+      // SP + total revenue
+      pagedScanByDate(from, to, (wf, wt, lo, hi) => scope(supabase.from('daily_metrics')
+        .select('date,brand_id,spend_cad,spend_usd,attributed_sales_cad,attributed_sales_usd,attributed_sales_7d_cad,attributed_sales_7d_usd,ad_clicks,ad_impressions,ad_orders,ad_orders_7d,revenue_cad,revenue_usd')
+        .gte('date', wf).lte('date', wt)
+        .order('date').order('asin').range(lo, hi)),
+      data => {
+        for (const r of data) {
+          const b = brandAt(r.brand_id || 'unknown-brand');
+          const sCad = Number(r.spend_cad || 0), sUsd = Number(r.spend_usd || 0);
+          const aCad = Number(r.attributed_sales_7d_cad ?? r.attributed_sales_cad ?? 0);
+          const aUsd = Number(r.attributed_sales_7d_usd ?? r.attributed_sales_usd ?? 0);
+          b.sp.spendCad += sCad; b.sp.spendUsd += sUsd;
+          b.sp.salesCad += aCad; b.sp.salesUsd += aUsd;
+          b.sp.clicks += Number(r.ad_clicks || 0);
+          b.sp.impressions += Number(r.ad_impressions || 0);
+          b.sp.orders += Number(r.ad_orders_7d ?? r.ad_orders ?? 0);
+          b.revCad += Number(r.revenue_cad || 0); b.revUsd += Number(r.revenue_usd || 0);
+          const d = dayAt(r.date);
+          d.spendCad += sCad; d.spendUsd += sUsd; d.salesCad += aCad; d.salesUsd += aUsd;
+          d.revCad += Number(r.revenue_cad || 0); d.revUsd += Number(r.revenue_usd || 0);   // daily TACOS base
+          d.clicks += Number(r.ad_clicks || 0); d.orders += Number(r.ad_orders_7d ?? r.ad_orders ?? 0);
+        }
+      }, { label: 'ppc daily_metrics' }),
+      // SB + SD
+      pagedScanByDate(from, to, (wf, wt, lo, hi) => scope(supabase.from('daily_brand_ads')
+        .select('date,brand_id,ad_product,spend_cad,spend_usd,sales_cad,sales_usd,clicks,impressions,orders')
+        .gte('date', wf).lte('date', wt)
+        .order('date').order('brand_id').order('ad_product').range(lo, hi)),
+      data => {
+        for (const r of data) {
+          const slot = r.ad_product === 'SB' ? 'sb' : r.ad_product === 'SD' ? 'sd' : null;
+          if (!slot) continue;
+          const e = brandAt(r.brand_id || 'unknown-brand')[slot];
+          e.spendCad += Number(r.spend_cad || 0); e.spendUsd += Number(r.spend_usd || 0);
+          e.salesCad += Number(r.sales_cad || 0); e.salesUsd += Number(r.sales_usd || 0);
+          e.clicks += Number(r.clicks || 0); e.impressions += Number(r.impressions || 0); e.orders += Number(r.orders || 0);
+          const d = dayAt(r.date);
+          d.spendCad += Number(r.spend_cad || 0); d.spendUsd += Number(r.spend_usd || 0);
+          d.salesCad += Number(r.sales_cad || 0); d.salesUsd += Number(r.sales_usd || 0);
+          d.clicks += Number(r.clicks || 0); d.orders += Number(r.orders || 0);
+        }
+      }, { label: 'ppc daily_brand_ads' }),
+      // PPC units (Sellerboard attribution — labeled as such in the UI), plus
+      // per-marketplace revenue for marketplaces OUTSIDE the CA/US wide
+      // columns (UK, Walmart…), Sellerboard basis (Mike, 2026-10-28).
+      pagedScanByDate(from, to, (wf, wt, lo, hi) => scope(supabase.from('sellerboard_daily')
         .select('date,brand_id,mp_id,currency,units_ppc,sales')
-        .gte('date', from).lte('date', to)
-        .order('date').order('sku').range(off, off + 999));
-      if (error) throw new Error(`sellerboard_daily read failed: ${error.message}`);
-      for (const r of (data || [])) {
-        const b = brandAt(r.brand_id || 'unknown-brand');
-        b.ppcUnits += Number(r.units_ppc || 0);
-        const code = MPcode(r.mp_id) || r.mp_id;
-        if (code === 'CA' || code === 'US') continue;   // CA/US revenue already rides the wide table
-        if (!(Number(r.sales) > 0)) continue;
-        const be = (b.revByMp = b.revByMp || {});
-        const bs = be[code] || (be[code] = { currency: r.currency, sales: 0 });
-        bs.sales += Number(r.sales) || 0;
-        const d = dayAt(r.date);
-        const de = (d.revByMp = d.revByMp || {});
-        const ds = de[code] || (de[code] = { currency: r.currency, sales: 0 });
-        ds.sales += Number(r.sales) || 0;
-      }
-      if (!data || data.length < 1000) break;
-    }
+        .gte('date', wf).lte('date', wt)
+        .order('date').order('mp_id').order('sku').range(lo, hi)),
+      data => {
+        for (const r of data) {
+          const b = brandAt(r.brand_id || 'unknown-brand');
+          b.ppcUnits += Number(r.units_ppc || 0);
+          const code = MPcode(r.mp_id) || r.mp_id;
+          if (code === 'CA' || code === 'US') continue;   // CA/US revenue already rides the wide table
+          if (!(Number(r.sales) > 0)) continue;
+          const be = (b.revByMp = b.revByMp || {});
+          const bs = be[code] || (be[code] = { currency: r.currency, sales: 0 });
+          bs.sales += Number(r.sales) || 0;
+          const d = dayAt(r.date);
+          const de = (d.revByMp = d.revByMp || {});
+          const ds = de[code] || (de[code] = { currency: r.currency, sales: 0 });
+          ds.sales += Number(r.sales) || 0;
+        }
+      }, { label: 'ppc sellerboard_daily' }),
+    ]);
 
     // Ads on marketplaces outside the CA/US wide tables (UK…), native
     // currency: SP from daily_metrics_mp (7d attribution, matching the
@@ -6773,42 +6771,40 @@ app.get('/api/ppc', async (req, res) => {
     const dayMp = (date, code, currency) => { const d = dayAt(date); const e = (d.adsByMp = d.adsByMp || {}); return e[code] || (e[code] = { currency, spend: 0, sales: 0, clicks: 0, orders: 0 }); };
     if (otherMpIds.length) {
       try {
-        for (let off = 0; ; off += 1000) {
-          const { data, error } = await scope(supabase.from('daily_metrics_mp')
+        await Promise.all([
+          pagedScanByDate(from, to, (wf, wt, lo, hi) => scope(supabase.from('daily_metrics_mp')
             .select('date,asin,brand_id,mp_id,currency,ad_spend,ad_attributed_sales,ad_attributed_sales_7d,ad_clicks,ad_impressions,ad_orders,ad_orders_7d')
-            .in('mp_id', otherMpIds).gte('date', from).lte('date', to)
+            .in('mp_id', otherMpIds).gte('date', wf).lte('date', wt)
             .or('ad_spend.gt.0,ad_clicks.gt.0,ad_attributed_sales.gt.0')
-            .order('date').order('asin').order('mp_id').range(off, off + 999));
-          if (error) throw new Error(error.message);
-          for (const r of (data || [])) {
-            const code = MPcode(r.mp_id) || r.mp_id;
-            const e = mpAds(brandAt(r.brand_id || 'unknown-brand'), code, r.currency, 'sp');
-            const sales = Number(r.ad_attributed_sales_7d ?? r.ad_attributed_sales ?? 0);
-            const orders = Number(r.ad_orders_7d ?? r.ad_orders ?? 0);
-            e.spend += Number(r.ad_spend || 0); e.sales += sales; e.clicks += Number(r.ad_clicks || 0);
-            e.impressions += Number(r.ad_impressions || 0); e.orders += orders;
-            const d = dayMp(r.date, code, r.currency);
-            d.spend += Number(r.ad_spend || 0); d.sales += sales; d.clicks += Number(r.ad_clicks || 0); d.orders += orders;
-          }
-          if (!data || data.length < 1000) break;
-        }
-        for (let off = 0; ; off += 1000) {
-          const { data, error } = await scope(supabase.from('daily_brand_ads_mp')
+            .order('date').order('asin').order('mp_id').range(lo, hi)),
+          data => {
+            for (const r of data) {
+              const code = MPcode(r.mp_id) || r.mp_id;
+              const e = mpAds(brandAt(r.brand_id || 'unknown-brand'), code, r.currency, 'sp');
+              const sales = Number(r.ad_attributed_sales_7d ?? r.ad_attributed_sales ?? 0);
+              const orders = Number(r.ad_orders_7d ?? r.ad_orders ?? 0);
+              e.spend += Number(r.ad_spend || 0); e.sales += sales; e.clicks += Number(r.ad_clicks || 0);
+              e.impressions += Number(r.ad_impressions || 0); e.orders += orders;
+              const d = dayMp(r.date, code, r.currency);
+              d.spend += Number(r.ad_spend || 0); d.sales += sales; d.clicks += Number(r.ad_clicks || 0); d.orders += orders;
+            }
+          }, { label: 'ppc daily_metrics_mp ads' }),
+          pagedScanByDate(from, to, (wf, wt, lo, hi) => scope(supabase.from('daily_brand_ads_mp')
             .select('date,brand_id,mp_id,currency,ad_product,spend,sales,clicks,impressions,orders')
-            .gte('date', from).lte('date', to)
-            .order('date').order('brand_id').order('mp_id').order('ad_product').range(off, off + 999));
-          if (error) throw new Error(error.message);
-          for (const r of (data || [])) {
-            const kind = r.ad_product === 'SB' ? 'sb' : r.ad_product === 'SD' ? 'sd' : null;
-            if (!kind) continue;
-            const code = MPcode(r.mp_id) || r.mp_id;
-            const e = mpAds(brandAt(r.brand_id || 'unknown-brand'), code, r.currency, kind);
-            for (const k of ['spend', 'sales', 'clicks', 'impressions', 'orders']) e[k] += Number(r[k] || 0);
-            const d = dayMp(r.date, code, r.currency);
-            d.spend += Number(r.spend || 0); d.sales += Number(r.sales || 0); d.clicks += Number(r.clicks || 0); d.orders += Number(r.orders || 0);
-          }
-          if (!data || data.length < 1000) break;
-        }
+            .gte('date', wf).lte('date', wt)
+            .order('date').order('brand_id').order('mp_id').order('ad_product').range(lo, hi)),
+          data => {
+            for (const r of data) {
+              const kind = r.ad_product === 'SB' ? 'sb' : r.ad_product === 'SD' ? 'sd' : null;
+              if (!kind) continue;
+              const code = MPcode(r.mp_id) || r.mp_id;
+              const e = mpAds(brandAt(r.brand_id || 'unknown-brand'), code, r.currency, kind);
+              for (const k of ['spend', 'sales', 'clicks', 'impressions', 'orders']) e[k] += Number(r[k] || 0);
+              const d = dayMp(r.date, code, r.currency);
+              d.spend += Number(r.spend || 0); d.sales += Number(r.sales || 0); d.clicks += Number(r.clicks || 0); d.orders += Number(r.orders || 0);
+            }
+          }, { label: 'ppc daily_brand_ads_mp' }),
+        ]);
       } catch (e) {
         if (!/does not exist|schema cache|ad_attributed_sales_7d|ad_orders_7d/i.test(e.message)) console.warn('[ppc] non-CA/US ads read failed:', e.message);
       }

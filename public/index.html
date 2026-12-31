@@ -1239,6 +1239,18 @@
       }
     }
 
+    // One /api/metrics/today request at a time: the Today period and the
+    // Today-card prefetch fired it twice on every load (2.5-6 s each).
+    // Concurrent callers share the in-flight request; later calls refetch.
+    let todayInflight = null;
+    function fetchToday() {
+      if (!todayInflight) {
+        todayInflight = fetch('/api/metrics/today').then(r => r.json());
+        todayInflight.finally(() => { todayInflight = null; }).catch(() => {});
+      }
+      return todayInflight;
+    }
+
     function setBrandPreset(key) {
       activeBrandPreset = key;
       localStorage.setItem('brandPreset', key);
@@ -1248,7 +1260,7 @@
       renderPeriodCards();
       productPage = 1; brandPage = 1;
       if (key === 'today') {
-        fetch('/api/metrics/today').then(r => r.json()).then(d => { todayTableData = d; renderTiles(); renderBrandTable(); renderProductTable(); });
+        fetchToday().then(d => { todayTableData = d; renderTiles(); renderBrandTable(); renderProductTable(); });
       } else if (key === 'yesterday') {
         fetch('/api/metrics/yesterday').then(r => r.json()).then(d => { yesterdayTableData = d; renderTiles(); renderBrandTable(); renderProductTable(); });
       } else if (key === 'custom') {
@@ -1651,7 +1663,7 @@
 
         // Today card data — prefetch regardless of the selected period.
         if (!todayTableData) {
-          fetch('/api/metrics/today').then(r => r.json()).then(d => {
+          fetchToday().then(d => {
             if (!todayTableData) { todayTableData = d; renderPeriodCards(); }
           }).catch(() => {});
         }
