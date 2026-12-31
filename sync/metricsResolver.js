@@ -118,11 +118,17 @@ function resolveByAsin({ wideRows = [], sbRows = [], feeByAsinMpDate = {}, from,
   }
   // Fee rows for (asin, mp, date) with no wide row that day (rare: fees posted
   // on a no-sale day) — still Amazon-side fees.
+  // A Set of (asin, date) seen in wideRows, built once: the previous
+  // wideRows.some() per fee key was O(fee keys × wide rows) — 25k × 121k on a
+  // 1-year range, ~25 s of CPU on the one Node thread, freezing every other
+  // request for up to a minute (weekly audit 2026-12-31). Same rule as before.
+  const wideSeen = new Set();
+  for (const r of wideRows) wideSeen.add(`${r.asin}|${r.date}`);
   for (const [key, fees] of Object.entries(feeByAsinMpDate)) {
     const [asin, mp, date] = key.split('|');
     if (!inRange(date) || !num(fees)) continue;
     const s = slot(byAsin, asin, mp);
-    const seenViaWide = wideRows.some(r => r.asin === asin && r.date === date);
+    const seenViaWide = wideSeen.has(`${asin}|${date}`);
     if (seenViaWide) continue;
     if (covered(mp, date)) { s.amz.fees += num(fees); s.amzDays.add(date); s.amzFeeDays.add(date); }
     else s.resolved.fees += num(fees);

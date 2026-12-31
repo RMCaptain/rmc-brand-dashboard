@@ -53,6 +53,7 @@ function run(label, file, args = []) {
     ['brands save retries a transient timeout', 'brands-save-retry.test.js'],
     ['long ranges scan in date windows', 'range-windows.test.js'],
     ['stub never posts to Slack', 'stub-no-slack.test.js'],
+    ['resolver stays linear', 'resolver-speed.test.js'],
     ['degraded build never cached', 'degraded-build.test.js'],
     ['preset store + save gate', 'preset-store.test.js'],
   ]) if (!run(label, path.join(DIR, file))) failures++;

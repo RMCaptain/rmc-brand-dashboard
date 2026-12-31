@@ -99,6 +99,13 @@ const T = {
     { date: D3, fees_cad: 31, fees_usd: 30, service_fees_cad: 8,  service_fees_usd: 2, refund_amount_cad: 0,  refund_amount_usd: 0, refund_fees_cad: 0, refund_fees_usd: 0, refund_count: 0, breakdown_cad: { Storage: 2 }, breakdown_usd: { Storage: 1 } },
   ],
 };
+// STUB_DATA_FILE: replace the fixture tables with a JSON dump (local CPU
+// profiling with production-sized data; never used by the suite).
+if (process.env.STUB_DATA_FILE) {
+  Object.assign(T, JSON.parse(require('fs').readFileSync(process.env.STUB_DATA_FILE, 'utf8')));
+  process.on('SIGTERM', () => process.exit(0));   // lets --cpu-prof write its file
+}
+const __sorted = new Map();   // memo of sorted tables per order spec (big dumps)
 function makeBuilder(table) {
   const rows = T[table] || [];
   const filters = []; let single = false, maybe = false, rangeArg = null; const orders = [];
@@ -126,8 +133,16 @@ function makeBuilder(table) {
         globalThis.__brandsTimeouts = (globalThis.__brandsTimeouts || 0) + 1;
         return resolve({ data: null, error: { message: 'canceling statement due to statement timeout' } });
       }
-      let out = rows.filter(r => filters.every(f => f(r)));
-      for (const [col, asc] of orders.reverse()) out = [...out].sort((p, q) => (p[col] < q[col] ? -1 : p[col] > q[col] ? 1 : 0) * (asc ? 1 : -1));
+      let out;
+      if (process.env.STUB_DATA_FILE && orders.length) {
+        const key = table + JSON.stringify(orders);
+        let sorted = __sorted.get(key);
+        if (!sorted) { sorted = rows.slice(); for (const [col, asc] of orders.slice().reverse()) sorted.sort((p, q) => (p[col] < q[col] ? -1 : p[col] > q[col] ? 1 : 0) * (asc ? 1 : -1)); __sorted.set(key, sorted); }
+        out = sorted.filter(r => filters.every(f => f(r)));
+      } else {
+        out = rows.filter(r => filters.every(f => f(r)));
+        for (const [col, asc] of orders.reverse()) out = [...out].sort((p, q) => (p[col] < q[col] ? -1 : p[col] > q[col] ? 1 : 0) * (asc ? 1 : -1));
+      }
       if (rangeArg) out = out.slice(rangeArg[0], rangeArg[1] + 1);
       if (proj) out = out.map(r => Object.fromEntries(proj.filter(c => c in r).map(c => [c, r[c]])));
       if (single) return resolve(out.length ? { data: out[0], error: null } : { data: null, error: { message: 'no rows' } });
